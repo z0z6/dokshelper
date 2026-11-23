@@ -4,8 +4,9 @@ const path = require('path');
 const fs = require('fs');
 
 const { Store } = require('./store');
-const { ClaudeAccount } = require('./claude-account');
-const { ClaudeCodeProvider, ApiProvider, OllamaProvider, findClaude } = require('./ai/providers');
+const { Accounts } = require('./accounts');
+const { createProvider, providerChain, ACCOUNT_IDS, DEFS } = require('./ai/providers');
+const cliTools = require('./ai/cli-tools');
 const privacy = require('../renderer/lib/privacy');
 
 const APP_NAME = 'Asystent IPET';
@@ -27,7 +28,7 @@ if (!app.requestSingleInstanceLock()) app.quit();
 let win = null;
 let tray = null;
 let quitting = false;
-let store, account;
+let store, accounts;
 
 const secretsFile = () => path.join(dataDir, 'klucz.bin');
 
@@ -45,17 +46,25 @@ function setApiKey(key) {
   else fs.writeFileSync(secretsFile(), 'b64:' + Buffer.from(key, 'utf8').toString('base64'));
 }
 
-function getProvider() {
-  const s = store.settings;
-  if (s.ai.provider === 'api') return new ApiProvider(s, getApiKey);
-  if (s.ai.provider === 'ollama') return new OllamaProvider(s);
-  if (s.ai.provider === 'offline') return null;
-  return new ClaudeCodeProvider(s);
+function getProvider(id) {
+  return createProvider(id || store.settings.ai.provider, store.settings, getApiKey);
+}
+
+function setConnected(id, value) {
+  const ai = store.settings.ai;
+  const patch = { ai: { connected: { [id]: value } } };
+  // pierwsze połączone konto (lub gdy wybrane nie jest połączone) staje się używanym
+  if (value && ai.provider !== id && (ai.provider === 'api' ? !getApiKey() : !(ai.connected || {})[ai.provider])) patch.ai.provider = id;
+  if (!value && ai.provider === id) {
+    const next = ACCOUNT_IDS.find((x) => x !== id && (ai.connected || {})[x]);
+    if (next) patch.ai.provider = next;
+  }
+  store.updateSettings(patch);
 }
 
 // ─────────── strażnik prywatności ───────────
 // Każde zapytanie do AI przechodzi tutaj. Gdy w tekście są dane osobowe któregokolwiek
-// ucznia (lub członków zespołu), a model nie działa lokalnie – wysyłka jest blokowana.
+// ucznia (lub członków zespołu) – wysyłka jest blokowana.
 function allSecrets() {
   const extra = [];
   const s = store.settings;
@@ -67,9 +76,9 @@ function allSecrets() {
   return [...list, ...extra];
 }
 
-function guard(text, provider) {
+function guard(text) {
   const leaks = privacy.findLeaks(text, allSecrets());
-  if (leaks.length && !(provider && provider.isLocal)) {
+  if (leaks.length) {
     const what = [...new Set(leaks.map((l) => `${l.kind} (${l.sample})`))].slice(0, 5).join(', ');
     const err = new Error(`Strażnik prywatności zablokował wysyłkę do AI – w treści wykryto: ${what}. Usuń te dane z tekstu orzeczenia lub dokumentu i spróbuj ponownie.`);
     err.code = 'PRIVACY_BLOCK';
@@ -149,7 +158,7 @@ function createWindow() {
       win.hide();
       if (!store.data.notified.trayHint) {
         store.data.notified.trayHint = true; store.save();
-        notify(`${APP_NAME} działa w tle`, 'Agent AI dokończy rozpoczęte dokumenty. Aplikację zamkniesz z menu ikony w zasobniku.');
+        notify(`${APP_NAME} działa w tle`, 'Agent AI dokończy rozpoczęte dokumenty. Aplikację zamkniesz z menu ikony w zasobniku (Zakończ). To zachowanie wyłączysz w Ustawieniach → Agent.');
       }
     }
   });
@@ -226,7 +235,7 @@ function registerIpc() {
     return win.isMaximized();
   });
 
-  handle('state:get', () => ({ settings: store.settings, students: store.students(), hasApiKey: !!getApiKey(), claudePath: findClaude(store.settings.ai.claudePath), outbox: store.data.outbox }));
+  handle('state:get', () => ({ settings: store.settings, students: store.students(), hasApiKey: !!getApiKey(), outbox: store.data.outbox }));
   handle('settings:set', (patch) => {
     const s = store.updateSettings(patch);
     if (patch && patch.ui && patch.ui.theme) nativeTheme.themeSource = patch.ui.theme;
@@ -250,33 +259,46 @@ function registerIpc() {
   handle('scan:read', (studentId, id) => 'data:image/jpeg;base64,' + fs.readFileSync(path.join(scansDir(), path.basename(studentId), path.basename(id))).toString('base64'));
 
   handle('apikey:set', (key) => { setApiKey((key || '').trim()); return !!getApiKey(); });
-  handle('ai:test', async () => {
-    const p = getProvider();
-    if (!p) return 'Tryb bez AI – dokumenty powstają z wbudowanej bazy wiedzy.';
-    return p.test();
+  handle('ai:test', async (id) => {
+    const target = id || store.settings.ai.provider;
+    const r = await getProvider(target).test();
+    if (ACCOUNT_IDS.includes(target) && !(store.settings.ai.connected || {})[target]) setConnected(target, true);
+    return r;
   });
   handle('ai:run', async (req) => {
-    const p = getProvider();
-    if (!p) throw new Error('Wybrano tryb bez AI.');
     const { task, system, prompt, webSearch, studentId } = req || {};
-    guard(`${system}\n${prompt}`, p);
-    store.logOutbox({ task, provider: p.label, local: p.isLocal, studentId, chars: (system || '').length + (prompt || '').length, webSearch: !!webSearch, preview: String(prompt || '').slice(0, 4000) });
-    const r = await p.run({ system, prompt, webSearch: !!webSearch && store.settings.ai.useWebSearch });
-    return { text: r.text };
+    guard(`${system}\n${prompt}`);
+    // wybrane konto; przy wyczerpanym limicie darmowego planu – kolejne połączone konto
+    let lastErr = null;
+    for (const id of providerChain(store.settings.ai)) {
+      const p = getProvider(id);
+      store.logOutbox({ task, provider: p.label, studentId, chars: (system || '').length + (prompt || '').length, webSearch: !!webSearch, preview: String(prompt || '').slice(0, 4000) });
+      try {
+        const r = await p.run({ system, prompt, webSearch: !!webSearch && store.settings.ai.useWebSearch });
+        return { text: r.text, provider: p.label };
+      } catch (e) {
+        lastErr = e;
+        if (e.code !== 'AI_LIMIT') throw e;
+      }
+    }
+    throw lastErr || new Error('Brak połączonego konta AI.');
   });
   handle('privacy:check', (text) => privacy.findLeaks(text, allSecrets()));
 
-  handle('claude:status', () => account.status());
-  handle('claude:install', () => account.install());
-  handle('claude:login', () => { store.updateSettings({ ai: { provider: 'claude-code' } }); return account.startLogin(); });
-  handle('claude:code', (code) => account.submitCode(code));
-  handle('claude:cancel', () => { account.cancelLogin(); return true; });
-  handle('claude:logout', () => account.logout());
-  handle('ai:browseClaude', async () => {
-    const r = await dialog.showOpenDialog(win, { title: 'Wskaż program Claude Code', properties: ['openFile'] });
+  // konta AI (ChatGPT / Gemini / Claude) – instalacja, logowanie, stan
+  const accId = (id) => { if (!ACCOUNT_IDS.includes(id)) throw new Error('Nieznane konto AI.'); return id; };
+  handle('account:status', (id) => accounts.status(accId(id)));
+  handle('account:install', (id) => accounts.install(accId(id)));
+  handle('account:login', (id, mode) => accounts.startLogin(accId(id), mode));
+  handle('account:code', (id, code) => accounts.submitCode(accId(id), code));
+  handle('account:cancel', (id) => { accounts.cancelLogin(accId(id)); return true; });
+  handle('account:logout', (id) => accounts.logout(accId(id)));
+  handle('account:browse', async (id) => {
+    accId(id);
+    const r = await dialog.showOpenDialog(win, { title: `Wskaż program ${DEFS[id].program}`, properties: ['openFile'] });
     if (r.canceled || !r.filePaths[0]) return null;
-    store.updateSettings({ ai: { claudePath: r.filePaths[0] } });
-    return r.filePaths[0];
+    store.updateSettings({ ai: { paths: { [id]: r.filePaths[0] } } });
+    return accounts.status(id);
   });
 
   handle('file:save', async ({ name, base64 }) => {
@@ -305,7 +327,13 @@ app.on('second-instance', () => showWindow());
 app.whenReady().then(() => {
   store = new Store(dataDir);
   nativeTheme.themeSource = process.env.APP_THEME || store.settings.ui.theme || 'system';
-  account = new ClaudeAccount({ getSettings: () => store.settings, emit });
+  cliTools.refreshPath();
+  accounts = new Accounts({
+    getSettings: () => store.settings,
+    emit,
+    onConnected: (id) => setConnected(id, true),
+    onDisconnected: (id) => setConnected(id, false)
+  });
   registerAppProtocol();
   lockDownNetwork();
   registerIpc();
@@ -314,7 +342,13 @@ app.whenReady().then(() => {
   app.on('activate', showWindow);
 });
 
-app.on('before-quit', () => { quitting = true; if (account) account.cancelLogin(); });
+// „Zakończ” kończy pracę aplikacji: zamyka okno, zasobnik i wszystkie uruchomione programy AI.
+app.on('before-quit', () => {
+  quitting = true;
+  if (accounts) accounts.cancelAll();
+  cliTools.killAll();
+  if (tray) { try { tray.destroy(); } catch (_) { /* ignore */ } tray = null; }
+});
 app.on('window-all-closed', () => {
   if (!store || !store.settings.agent.runInBackground || !tray) app.quit();
 });

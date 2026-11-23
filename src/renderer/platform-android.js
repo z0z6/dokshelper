@@ -2,7 +2,7 @@
 /* global IPET */
 // Android (Capacitor): ten sam interfejs `window.api` co w Electronie (preload.js).
 // Dane uczniów i skany – w prywatnym katalogu aplikacji na telefonie/tablecie.
-// Do AI (klucz API Claude lub lokalny Ollama) trafia wyłącznie tekst po pseudonimizacji,
+// Do AI (klucz API Claude) trafia wyłącznie tekst po pseudonimizacji,
 // sprawdzony przez tego samego strażnika prywatności co na komputerze.
 (function () {
   if (window.api || !window.Capacitor || !window.Capacitor.isNativePlatform || !window.Capacitor.isNativePlatform()) return;
@@ -18,8 +18,8 @@
   const DEFAULT_SETTINGS = {
     school: { nazwa: '', miejscowosc: '', dyrektor: '', rokSzkolny: `${year()}/${year() + 1}` },
     team: [],
-    ai: { provider: 'api', model: 'sonnet', apiModel: 'claude-sonnet-5-5', claudePath: '', useWebSearch: true, ollamaUrl: 'http://127.0.0.1:11434', ollamaModel: 'qwen2.5:14b' },
-    agent: { autoAnalyze: true, autoResearch: true, autoGenerate: true, runInBackground: true, notifications: true },
+    ai: { provider: 'api', model: 'sonnet', apiModel: 'claude-sonnet-5-5', useWebSearch: true, fallback: false, connected: {}, consent: {}, paths: {} },
+    agent: { autoAnalyze: true, autoResearch: true, autoGenerate: true, runInBackground: false, notifications: true },
     ui: { theme: 'system' }
   };
 
@@ -40,6 +40,10 @@
       const r = await FS.readFile({ path: FILE, directory: DATA, encoding: 'utf8' });
       const raw = JSON.parse(r.data);
       data = { settings: deepMerge(DEFAULT_SETTINGS, raw.settings), students: raw.students || {}, outbox: raw.outbox || [] };
+      // na Androidzie działa wyłącznie klucz API (usunięto tryby „Lokalny model” i „Bez AI”)
+      data.settings.ai.provider = 'api';
+      delete data.settings.ai.ollamaUrl;
+      delete data.settings.ai.ollamaModel;
     } catch (_) {
       data = { settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), students: {}, outbox: [] };
     }
@@ -53,8 +57,6 @@
   const students = () => Object.values(data.students).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
 
   async function getKey() { const r = await PREF.get({ key: 'anthropic_api_key' }); return r.value || ''; }
-
-  function isLoopback(u) { try { const h = new URL(u).hostname; return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h); } catch (_) { return false; } }
 
   function allSecrets() {
     const out = [];
@@ -86,19 +88,11 @@
     return { text: texts.join('\n') };
   }
 
-  async function ollama({ system, prompt }) {
-    const url = (data.settings.ai.ollamaUrl || '').replace(/\/$/, '');
-    const res = await fetch(url + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: data.settings.ai.ollamaModel, stream: false, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }) });
-    if (!res.ok) throw new Error('Ollama: ' + res.status);
-    const j = await res.json();
-    return { text: (j.message && j.message.content) || '' };
-  }
-
   const listeners = {};
   window.api = {
     info: async () => ({ version: VERSION, platform: 'android', dataDir: 'pamięć aplikacji na urządzeniu', portable: false, today: new Date().toISOString(), mobile: true }),
     windowControl: async () => false,
-    getState: async () => { await load(); return { settings: data.settings, students: students(), hasApiKey: !!(await getKey()), claudePath: null, outbox: data.outbox }; },
+    getState: async () => { await load(); return { settings: data.settings, students: students(), hasApiKey: !!(await getKey()), outbox: data.outbox }; },
     setSettings: async (patch) => { await load(); data.settings = deepMerge(data.settings, patch); if (patch && Array.isArray(patch.team)) data.settings.team = patch.team; await save(); return data.settings; },
     saveStudent: async (s) => { await load(); s.updatedAt = new Date().toISOString(); if (!s.createdAt) s.createdAt = s.updatedAt; data.students[s.id] = s; await save(); return s; },
     deleteStudent: async (id) => { await load(); delete data.students[id]; await save(); try { await FS.rmdir({ path: 'skany/' + id, directory: DATA, recursive: true }); } catch (_) { /* brak */ } return true; },
@@ -107,31 +101,26 @@
     setApiKey: async (k) => { if (k && k.trim()) await PREF.set({ key: 'anthropic_api_key', value: k.trim() }); else await PREF.remove({ key: 'anthropic_api_key' }); return !!(await getKey()); },
     testAi: async () => {
       await load();
-      const p = data.settings.ai.provider;
-      if (p === 'offline') return 'Tryb bez AI – dokumenty powstają z wbudowanej bazy wiedzy.';
-      const r = p === 'ollama' ? await ollama({ system: 'Test', prompt: 'Odpowiedz: {"ok":true}' }) : await anthropic({ system: 'Jesteś testem połączenia.', prompt: 'Odpowiedz dokładnie tekstem: {"ok":true}' });
+      const r = await anthropic({ system: 'Jesteś testem połączenia.', prompt: 'Odpowiedz dokładnie tekstem: {"ok":true}' });
       return 'Połączenie działa: ' + r.text.trim().slice(0, 40);
     },
     aiRun: async (req) => {
       await load();
-      const p = data.settings.ai.provider;
-      if (p === 'offline') throw new Error('Wybrano tryb bez AI.');
-      const local = p === 'ollama' && isLoopback(data.settings.ai.ollamaUrl);
       const leaks = IPET.privacy.findLeaks(`${req.system}\n${req.prompt}`, allSecrets());
-      if (leaks.length && !local) throw new Error('Strażnik prywatności zablokował wysyłkę do AI – w treści wykryto: ' + [...new Set(leaks.map((l) => `${l.kind} (${l.sample})`))].slice(0, 5).join(', ') + '.');
-      data.outbox.unshift({ at: new Date().toISOString(), task: req.task, provider: p === 'ollama' ? 'Ollama' : 'Klucz API Claude', local, studentId: req.studentId, chars: (req.system || '').length + (req.prompt || '').length, webSearch: !!req.webSearch, preview: String(req.prompt || '').slice(0, 4000) });
+      if (leaks.length) throw new Error('Strażnik prywatności zablokował wysyłkę do AI – w treści wykryto: ' + [...new Set(leaks.map((l) => `${l.kind} (${l.sample})`))].slice(0, 5).join(', ') + '.');
+      data.outbox.unshift({ at: new Date().toISOString(), task: req.task, provider: 'Klucz API Claude', studentId: req.studentId, chars: (req.system || '').length + (req.prompt || '').length, webSearch: !!req.webSearch, preview: String(req.prompt || '').slice(0, 4000) });
       data.outbox = data.outbox.slice(0, 80);
       await save();
-      return p === 'ollama' ? ollama(req) : anthropic({ ...req, webSearch: !!req.webSearch && data.settings.ai.useWebSearch });
+      return anthropic({ ...req, webSearch: !!req.webSearch && data.settings.ai.useWebSearch });
     },
     privacyCheck: async (text) => { await load(); return IPET.privacy.findLeaks(text, allSecrets()); },
-    claudeStatus: async () => ({ installed: false, loggedIn: false, unsupported: true }),
-    claudeInstall: async () => { throw new Error('Na Androidzie użyj klucza API.'); },
-    claudeLogin: async () => { throw new Error('Na Androidzie użyj klucza API.'); },
-    claudeCode: async () => false,
-    claudeCancel: async () => true,
-    claudeLogout: async () => ({ installed: false, loggedIn: false }),
-    browseClaude: async () => null,
+    accountStatus: async (id) => ({ id, installed: false, loggedIn: false, unsupported: true }),
+    accountInstall: async () => { throw new Error('Na Androidzie użyj klucza API.'); },
+    accountLogin: async () => { throw new Error('Na Androidzie użyj klucza API.'); },
+    accountCode: async () => false,
+    accountCancel: async () => true,
+    accountLogout: async (id) => ({ id, installed: false, loggedIn: false }),
+    accountBrowse: async () => null,
     saveFile: async ({ name, base64 }) => {
       const r = await FS.writeFile({ path: 'eksport/' + name, directory: 'CACHE', data: base64, recursive: true });
       try { await P.Share.share({ title: name, url: r.uri, dialogTitle: 'Zapisz lub wyślij dokument' }); } catch (_) { /* anulowano */ }

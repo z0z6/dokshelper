@@ -19,16 +19,16 @@ contextBridge.exposeInMainWorld('api', {
   saveScan: (studentId, name, base64) => call('scan:save', studentId, name, base64),
   readScan: (studentId, id) => call('scan:read', studentId, id),
   setApiKey: (k) => call('apikey:set', k),
-  testAi: () => call('ai:test'),
+  testAi: (id) => call('ai:test', id),
   aiRun: (req) => call('ai:run', req),
   privacyCheck: (text) => call('privacy:check', text),
-  claudeStatus: () => call('claude:status'),
-  claudeInstall: () => call('claude:install'),
-  claudeLogin: () => call('claude:login'),
-  claudeCode: (code) => call('claude:code', code),
-  claudeCancel: () => call('claude:cancel'),
-  claudeLogout: () => call('claude:logout'),
-  browseClaude: () => call('ai:browseClaude'),
+  accountStatus: (id) => call('account:status', id),
+  accountInstall: (id) => call('account:install', id),
+  accountLogin: (id, mode) => call('account:login', id, mode),
+  accountCode: (id, code) => call('account:code', id, code),
+  accountCancel: (id) => call('account:cancel', id),
+  accountLogout: (id) => call('account:logout', id),
+  accountBrowse: (id) => call('account:browse', id),
   saveFile: (f) => call('file:save', f),
   saveFiles: (f) => call('file:saveMany', f),
   showFile: (p) => call('shell:showFile', p),
@@ -36,7 +36,7 @@ contextBridge.exposeInMainWorld('api', {
   openExternal: (u) => call('shell:openExternal', u),
   notify: (t, b) => call('notify', t, b),
   on: (channel, fn) => {
-    const allowed = ['window:state', 'claude:log', 'claude:login'];
+    const allowed = ['window:state', 'account:log', 'account:login'];
     if (!allowed.includes(channel)) return () => {};
     const h = (_e, payload) => fn(payload);
     ipcRenderer.on(channel, h);

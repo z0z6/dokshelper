@@ -44,6 +44,19 @@ jobs:
   windows:
     needs: test
     runs-on: windows-latest
+    env:
+      # Podpis instalatora (opcjonalny) – Azure Artifact Signing; bez sekretów instalator jest niepodpisany
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      SIGN_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      SIGN_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      SIGN_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+      SIGN_PUBLISHER: ${{ secrets.AZURE_SIGNING_PUBLISHER }}
+      # Tożsamość pakietu z Partner Center (Microsoft Store) – zmienne repozytorium
+      APPX_IDENTITY_NAME: ${{ vars.APPX_IDENTITY_NAME }}
+      APPX_PUBLISHER: ${{ vars.APPX_PUBLISHER }}
+      APPX_PUBLISHER_DISPLAY_NAME: ${{ vars.APPX_PUBLISHER_DISPLAY_NAME }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,13 +64,39 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run dist:win
+      - name: Instalator .exe (NSIS, dla bieżącego użytkownika)
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARGS=()
+          if [ -n "$SIGN_ACCOUNT" ] && [ -n "$AZURE_CLIENT_SECRET" ]; then
+            echo "Podpisuję instalator (Azure Artifact Signing)"
+            ARGS+=("-c.win.azureSignOptions.publisherName=$SIGN_PUBLISHER" "-c.win.azureSignOptions.endpoint=$SIGN_ENDPOINT" "-c.win.azureSignOptions.codeSigningAccountName=$SIGN_ACCOUNT" "-c.win.azureSignOptions.certificateProfileName=$SIGN_PROFILE")
+          else
+            echo "::notice::Instalator nie jest podpisany – dodaj sekrety AZURE_* (README → Windows 11) albo publikuj przez Microsoft Store."
+          fi
+          npx electron-builder --win nsis --publish never "${ARGS[@]}"
+      - name: Pakiet MSIX dla Microsoft Store (Store podpisuje go sam)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARGS=()
+          [ -n "$APPX_IDENTITY_NAME" ] && ARGS+=("-c.appx.identityName=$APPX_IDENTITY_NAME")
+          [ -n "$APPX_PUBLISHER" ] && ARGS+=("-c.appx.publisher=$APPX_PUBLISHER")
+          [ -n "$APPX_PUBLISHER_DISPLAY_NAME" ] && ARGS+=("-c.appx.publisherDisplayName=$APPX_PUBLISHER_DISPLAY_NAME")
+          [ -z "$APPX_IDENTITY_NAME" ] && echo "::notice::Brak zmiennych APPX_* – pakiet MSIX ma tożsamość testową; przed wysłaniem do Microsoft Store ustaw je wg README."
+          npx electron-builder --win appx --publish never "${ARGS[@]}"
       - uses: actions/upload-artifact@v4
         with:
-          name: Asystent-IPET-windows-portable
-          path: dist/*portable.exe
+          name: Asystent-IPET-windows-instalator
+          path: dist/*-instalator.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Asystent-IPET-windows-Microsoft-Store
+          path: dist/*.appx
           if-no-files-found: error
 
   android:

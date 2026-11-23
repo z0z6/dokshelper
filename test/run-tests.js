@@ -75,5 +75,64 @@ test('normalizacja dokumentu z odpowiedzi AI', () => {
 test('normalizacja analizy', () => { const a = PR.normalizeAnalysis({ niepelnosprawnosci: ['autyzm', 'NI_UMIARKOWANY', 'XYZ'], obszary: { d3: 'mowa' }, dokumenty: [{ typ: 'ipet' }, { typ: 'zly' }] }); assert.deepStrictEqual(a.niepelnosprawnosci, ['AUTYZM', 'NI_UMIARKOWANY']); assert.strictEqual(a.dokumenty.length, 1); });
 test('baza wiedzy – wszystkie stany mają metody i cele lub opis', () => { for (const [k, c] of Object.entries(K.CONDITIONS)) assert.ok(c.nazwa && c.opis, k); });
 
+console.log('Konta AI i ustawienia');
+const AI = require('../src/main/ai/providers');
+const ST = require('../src/main/store');
+const baseAi = () => JSON.parse(JSON.stringify(ST.DEFAULT_SETTINGS.ai));
+test('trzy konta AI, bez trybu lokalnego i „bez AI”', () => { assert.deepStrictEqual(AI.ACCOUNT_IDS, ['codex', 'gemini', 'claude-code']); assert.ok(!('OllamaProvider' in AI)); });
+test('domyślnie darmowe konto ChatGPT, okno zamyka aplikację', () => { assert.strictEqual(ST.DEFAULT_SETTINGS.ai.provider, 'codex'); assert.strictEqual(ST.DEFAULT_SETTINGS.agent.runInBackground, false); });
+test('migracja: Ollama/Bez AI → ChatGPT, praca w tle wyłączona', () => {
+  for (const old of ['ollama', 'offline']) {
+    const raw = { version: 1, settings: { ai: { provider: old, ollamaUrl: 'x', ollamaModel: 'y' }, agent: { runInBackground: true } } };
+    const d = ST.deepMerge(JSON.parse(JSON.stringify({ version: 2, settings: ST.DEFAULT_SETTINGS })), raw);
+    assert.ok(ST.migrate(d, raw));
+    assert.strictEqual(d.settings.ai.provider, 'codex');
+    assert.strictEqual(d.settings.agent.runInBackground, false);
+    assert.ok(!('ollamaUrl' in d.settings.ai));
+    assert.strictEqual(d.version, ST.DATA_VERSION);
+  }
+});
+test('migracja: konto Claude zostaje', () => {
+  const raw = { version: 1, settings: { ai: { provider: 'claude-code', claudePath: '/opt/claude' } } };
+  const d = ST.deepMerge(JSON.parse(JSON.stringify({ version: 2, settings: ST.DEFAULT_SETTINGS })), raw);
+  ST.migrate(d, raw);
+  assert.strictEqual(d.settings.ai.provider, 'claude-code');
+  assert.strictEqual(d.settings.ai.paths['claude-code'], '/opt/claude');
+});
+test('kolejność kont przy wyczerpanym limicie', () => {
+  const ai = { ...baseAi(), provider: 'gemini', connected: { codex: true, gemini: true, 'claude-code': false } };
+  assert.deepStrictEqual(AI.providerChain(ai), ['gemini', 'codex']);
+  assert.deepStrictEqual(AI.providerChain({ ...ai, fallback: false }), ['gemini']);
+  assert.deepStrictEqual(AI.providerChain({ ...ai, provider: 'api' }), ['api']);
+});
+test('ChatGPT: bez narzędzia powłoki, tylko do odczytu, treść przez stdin', () => {
+  const a = new AI.CodexProvider({ ai: baseAi() }).args({ outFile: '/tmp/o.txt', webSearch: true });
+  assert.ok(a.includes('features.shell_tool=false') && a.includes('read-only') && a.includes('web_search=live'));
+  assert.strictEqual(a[a.length - 1], '-');
+  assert.ok(new AI.CodexProvider({ ai: baseAi() }).args({ outFile: 'o', webSearch: false }).includes('web_search=disabled'));
+});
+test('Gemini: tryb bez okna z piaskownicą; długie zapytania strumieniem JSON', () => {
+  const a = new AI.GeminiProvider({ ai: baseAi() }).args({ full: 'treść' });
+  assert.ok(a.includes('--sandbox') && a.includes('json') && a.includes('--disable-slash-commands'));
+  assert.deepStrictEqual(a.slice(-2), ['-p', 'treść']);
+  const s = new AI.GeminiProvider({ ai: baseAi() }).args({ full: 'x', stream: true });
+  assert.ok(s.includes('stream-json') && !s.includes('-p'));
+});
+test('Claude: bez narzędzi plikowych', () => {
+  const a = new AI.ClaudeCodeProvider({ ai: baseAi() }).args({ webSearch: true });
+  assert.strictEqual(a[a.indexOf('--tools') + 1], 'WebSearch,WebFetch');
+});
+test('odczyt odpowiedzi Antigravity (json i stream-json)', () => {
+  assert.strictEqual(AI.parseAgyOutput('{"status":"SUCCESS","response":"{\\"ok\\":true}"}').response, '{"ok":true}');
+  const nd = ['{"event":"init","conversation_id":"a"}', '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"O"}}', '{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'].join('\n');
+  assert.strictEqual(AI.parseAgyOutput(nd).response, 'OK');
+});
+test('rozpoznanie limitu i braku logowania', () => {
+  assert.strictEqual(AI.classify(AI.DEFS.codex, "You've hit your usage limit. Try again later.").code, 'AI_LIMIT');
+  assert.strictEqual(AI.classify(AI.DEFS.gemini, 'Individual quota reached. Please upgrade your subscription').code, 'AI_LIMIT');
+  assert.strictEqual(AI.classify(AI.DEFS.codex, 'Not logged in').code, 'AI_AUTH');
+  assert.strictEqual(AI.classify(AI.DEFS.gemini, 'authentication required').code, 'AI_AUTH');
+});
+
 console.log(`\n${passed} zaliczonych, ${failed} niezaliczonych`);
 process.exit(failed ? 1 : 0);

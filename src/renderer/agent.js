@@ -112,14 +112,14 @@
       const settings = this.getSettings();
       let s = this.getStudent(studentId);
       if (!s) return;
-      const offline = settings.ai.provider === 'offline';
       this.current = { studentId, step: 'drafts', label: 'Tworzę wersje wzorcowe…', done: 0, total: 0, docs: {} };
       this.onChange();
-      s = await this.update(studentId, (x) => { x.agent = { status: offline ? 'done' : 'running', startedAt: new Date().toISOString(), errors: [] }; this.ensureDrafts(x); });
-      if (offline || !s) return;
+      s = await this.update(studentId, (x) => { x.agent = { status: 'running', startedAt: new Date().toISOString(), errors: [] }; this.ensureDrafts(x); });
+      if (!s) return;
 
       const errors = [];
-      const fail = (step, e) => { errors.push(`${step}: ${e.message || e}`); if (/Strażnik prywatności/.test(e.message || '')) throw e; };
+      // strażnik prywatności, brak logowania lub wyczerpane limity wszystkich kont – przerwij zamiast powtarzać
+      const fail = (step, e) => { errors.push(`${step}: ${e.message || e}`); if (/Strażnik prywatności|nie jest zalogowane|Nie znaleziono programu|Wyczerpano limit|Brak klucza API/.test(e.message || '')) throw e; };
 
       try {
         // 1. analiza
@@ -173,7 +173,7 @@
           };
           await Promise.all([worker(), worker()]);
         }
-      } catch (e) { errors.push(e.message || String(e)); }
+      } catch (e) { const m = e.message || String(e); if (!errors.some((x) => x.endsWith(m))) errors.push(m); }
 
       s = await this.update(studentId, (x) => { x.agent = { status: errors.length ? 'error' : 'done', finishedAt: new Date().toISOString(), errors }; });
       if (!s) return;

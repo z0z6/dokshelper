@@ -9,7 +9,6 @@ const state = {
   settings: null,
   students: [],
   hasApiKey: false,
-  claudePath: null,
   outbox: [],
   view: 'dashboard',
   studentId: null,
@@ -17,7 +16,9 @@ const state = {
   studentTab: 'docs',
   add: null,
   settingsTab: 'school',
-  claude: { status: null, login: null, installing: false, log: '', advanced: false },
+  accounts: {}, // id -> stan konta AI z procesu głównego (zainstalowany, zalogowany…)
+  acc: {}, // id -> stan interfejsu: instalacja, log, logowanie, przewodnik
+  aiAdvanced: false,
   kbCode: 'NI_UMIARKOWANY',
   search: ''
 };
@@ -46,12 +47,23 @@ async function init() {
   window.addEventListener('focus', () => document.body.classList.remove('window-blur'));
   document.getElementById('content').addEventListener('scroll', (e) => e.target.classList.toggle('scrolled', e.target.scrollTop > 4));
 
-  api.on('claude:log', (t) => { state.claude.log = (state.claude.log + t).slice(-4000); const el = document.querySelector('.acc-log'); if (el) el.textContent = state.claude.log.split('\n').slice(-6).join('\n'); });
-  api.on('claude:login', (ev) => {
-    const C = state.claude;
-    if (ev.stage === 'url' || ev.stage === 'code') { C.login = { ...(C.login || {}), stage: ev.stage, url: ev.url || (C.login && C.login.url) }; render(); }
-    if (ev.stage === 'done') { C.login = null; C.status = ev.status; toast('Połączono z kontem Claude', 'success'); render(); }
-    if (ev.stage === 'error') { C.login = null; errToast(new Error(ev.error)); render(); }
+  api.on('account:log', ({ id, text }) => {
+    const A = accUi(id);
+    A.log = (A.log + text).slice(-4000);
+    const el = document.querySelector(`.acc-log[data-id="${id}"]`);
+    if (el) el.textContent = A.log.split('\n').slice(-6).join('\n');
+  });
+  api.on('account:login', (ev) => {
+    const A = accUi(ev.id);
+    if (ev.stage === 'done') {
+      A.login = null;
+      state.accounts[ev.id] = ev.status;
+      loadState().then(() => { toast(`Połączono z kontem ${accDef(ev.id).name}`, 'success', 5000); render(); });
+      return;
+    }
+    if (ev.stage === 'error') { A.login = null; errToast(new Error(ev.error)); render(); return; }
+    A.login = { ...(A.login || {}), stage: ev.stage, mode: ev.mode, url: ev.url || (A.login && A.login.url), code: ev.code || (A.login && A.login.code) };
+    if (state.view === 'settings') rerender();
   });
 
   Agent.getSettings = () => state.settings;
@@ -61,7 +73,7 @@ async function init() {
   Agent.onChange = () => { if (pending) return; pending = true; requestAnimationFrame(() => { pending = false; if (!isTyping()) render(); else renderSidebar(); }); };
 
   render();
-  if (state.settings.ai.provider === 'claude-code' && !isMobile()) refreshClaude();
+  if (!isMobile()) refreshAccounts();
   // dokończ pracę agenta przerwaną zamknięciem aplikacji
   for (const s of state.students) if (s.agent && s.agent.status === 'running') Agent.enqueue(s.id);
 }
@@ -81,7 +93,6 @@ async function loadState() {
   state.settings = r.settings;
   state.students = r.students;
   state.hasApiKey = r.hasApiKey;
-  state.claudePath = r.claudePath;
   state.outbox = r.outbox || [];
 }
 
@@ -113,6 +124,7 @@ function go(view, opts = {}) {
   if (opts.tab) state.studentTab = opts.tab;
   render();
   document.getElementById('content').scrollTop = 0;
+  if (view === 'settings' && state.settingsTab === 'ai' && !isMobile()) refreshAccounts();
 }
 
 // ───────────────────────── pasek boczny ─────────────────────────
@@ -123,16 +135,16 @@ function agentSummary() {
     return { cls: 'busy', t1: 'Agent pracuje…', t2: `${s ? fullName(s) : ''} · ${c.label}${c.total ? ` ${c.done}/${c.total}` : ''}` };
   }
   const p = state.settings.ai.provider;
-  if (p === 'offline') return { cls: 'off', t1: 'Tryb bez AI', t2: 'Dokumenty z wbudowanej bazy wiedzy' };
-  const st = state.claude.status;
-  if (p === 'claude-code' && st && !st.loggedIn) return { cls: 'err', t1: 'Agent: brak połączenia', t2: 'Połącz z kontem Claude w Ustawieniach' };
-  if (p === 'api' && !state.hasApiKey) return { cls: 'err', t1: 'Agent: brak klucza API', t2: 'Wklej klucz w Ustawieniach' };
+  const st = state.accounts[p];
+  if (p !== 'api' && !isMobile() && st && !st.loggedIn) return { cls: 'err', t1: 'Agent: brak połączenia', t2: 'Połącz konto AI w Ustawieniach' };
+  if ((p === 'api' || isMobile()) && !state.hasApiKey) return { cls: 'err', t1: 'Agent: brak klucza API', t2: 'Wklej klucz w Ustawieniach' };
   const q = Agent.queue.length;
   return { cls: '', t1: 'Agent gotowy', t2: q ? `W kolejce: ${q}` : providerLabel() };
 }
 
 function providerLabel() {
-  return { 'claude-code': 'Claude (Twoje konto)', api: 'Claude (klucz API)', ollama: 'Lokalny model (Ollama)', offline: 'Bez AI' }[state.settings.ai.provider];
+  if (isMobile()) return 'Claude (klucz API)';
+  return { codex: 'ChatGPT (Twoje konto)', gemini: 'Gemini (konto Google)', 'claude-code': 'Claude (Twoje konto)', api: 'Claude (klucz API)' }[state.settings.ai.provider] || '';
 }
 
 function renderSidebar() {
@@ -239,11 +251,12 @@ function privacyCard() {
 
 function connectBanner() {
   const p = state.settings.ai.provider;
-  if (p === 'claude-code' && state.claude.status && !state.claude.status.loggedIn && !isMobile()) {
-    return h('div', { class: 'connect-banner' }, iconEl('sparkles', 20), h('div', { style: { flex: 1 } }, h('b', null, 'Połącz aplikację z kontem Claude'), h('div', { class: 'muted small' }, 'Agent AI opracuje dokumenty indywidualnie i sprawdzi aktualną wiedzę w internecie. Bez połączenia powstaną wersje wzorcowe.')), h('button', { class: 'btn primary', onclick: () => { state.settingsTab = 'ai'; go('settings'); } }, 'Połącz'));
+  const st = state.accounts[p];
+  if (!isMobile() && p !== 'api' && st && !st.loggedIn) {
+    return h('div', { class: 'connect-banner card' }, iconEl('sparkles', 20), h('div', { style: { flex: 1 } }, h('b', null, 'Połącz aplikację z kontem AI'), h('div', { class: 'muted small' }, 'Wystarczy darmowe konto ChatGPT lub Google. Agent opracuje dokumenty indywidualnie i sprawdzi aktualną wiedzę w internecie. Bez połączenia powstaną tylko wersje wzorcowe.')), h('button', { class: 'btn primary', onclick: () => { state.settingsTab = 'ai'; go('settings'); } }, 'Połącz'));
   }
-  if ((p === 'api' || (isMobile() && p === 'claude-code')) && !state.hasApiKey) {
-    return h('div', { class: 'connect-banner' }, iconEl('key', 20), h('div', { style: { flex: 1 } }, h('b', null, 'Dodaj klucz API Claude'), h('div', { class: 'muted small' }, 'Bez klucza dokumenty powstaną z wbudowanej bazy wiedzy.')), h('button', { class: 'btn primary', onclick: () => { state.settingsTab = 'ai'; go('settings'); } }, 'Ustawienia'));
+  if ((p === 'api' || isMobile()) && !state.hasApiKey) {
+    return h('div', { class: 'connect-banner card' }, iconEl('key', 20), h('div', { style: { flex: 1 } }, h('b', null, 'Dodaj klucz API Claude'), h('div', { class: 'muted small' }, 'Bez klucza dokumenty powstaną z wbudowanej bazy wiedzy.')), h('button', { class: 'btn primary', onclick: () => { state.settingsTab = 'ai'; go('settings'); } }, 'Ustawienia'));
   }
   return null;
 }
@@ -477,7 +490,7 @@ async function saveNewStudent(runAgent) {
   Agent.ensureDrafts(s);
   const saved = await persist(s, true);
   state.add = null;
-  toast(runAgent && state.settings.ai.provider !== 'offline' ? 'Zapisano. Agent opracowuje dokumenty w tle.' : 'Zapisano. Utworzono wersje wzorcowe dokumentów.', 'success', 4500);
+  toast(runAgent ? 'Zapisano. Agent opracowuje dokumenty w tle.' : 'Zapisano. Utworzono wersje wzorcowe dokumentów.', 'success', 4500);
   if (runAgent) Agent.enqueue(saved.id);
   go('student', { studentId: saved.id, tab: 'docs' });
 }
@@ -533,7 +546,6 @@ function agentBanner(s) {
 }
 
 function runAgentFor(s, opts) {
-  if (state.settings.ai.provider === 'offline') { toast('Wybrano tryb bez AI – zmień go w Ustawieniach → AI.', 'info', 5000); return; }
   Agent.enqueue(s.id, opts || {});
   toast('Agent rozpoczął pracę w tle.', 'info', 2500);
 }
@@ -557,7 +569,7 @@ function studentDocs(s) {
       h('div', { class: 'doc-card-foot' },
         d ? h('span', { class: 'muted xsmall' }, (d.edited ? 'edytowano ' : 'utworzono ') + fmtDateTime(d.updatedAt)) : h('span'),
         h('div', { class: 'spacer' }),
-        !d ? h('button', { class: 'btn sm', onclick: async (e) => { e.stopPropagation(); await Agent.update(s.id, (x) => { Agent.ensureDrafts(x, [p.id]); }); if (!CAT.byId(p.id).noAi && state.settings.ai.provider !== 'offline') Agent.enqueue(s.id, { docs: [p.id] }); render(); } }, iconEl('plus', 12), 'Utwórz')
+        !d ? h('button', { class: 'btn sm', onclick: async (e) => { e.stopPropagation(); await Agent.update(s.id, (x) => { Agent.ensureDrafts(x, [p.id]); }); if (!CAT.byId(p.id).noAi) Agent.enqueue(s.id, { docs: [p.id] }); render(); } }, iconEl('plus', 12), 'Utwórz')
           : h('button', { class: 'btn sm', onclick: (e) => { e.stopPropagation(); exportDoc(s, p.id); } }, iconEl('download', 12), 'DOCX')));
   }));
 }
@@ -652,14 +664,14 @@ function viewDoc() {
     return h('div', { class: 'card doc-section' },
       h('div', { class: 'doc-section-head' }, h('h3', null, sec.title), h('div', { class: 'spacer' }),
         sec.local ? h('span', { class: 'chip green', title: 'Ta część jest uzupełniana lokalnie danymi ucznia i nie trafia do AI' }, iconEl('lock', 10), ' lokalnie') : null,
-        !sec.local && !t.noAi && state.settings.ai.provider !== 'offline' ? h('button', { class: 'btn plain sm', onclick: () => refineDialog(s, d, i) }, iconEl('wand', 12), 'Popraw z AI') : null),
+        !sec.local && !t.noAi ? h('button', { class: 'btn plain sm', onclick: () => refineDialog(s, d, i) }, iconEl('wand', 12), 'Popraw z AI') : null),
       ta);
   });
   return h('div', null,
     toolbar(t.short,
       h('button', { class: 'btn', onclick: () => go('student', { tab: 'docs' }) }, iconEl('chevronL', 13), fullName(s)),
       h('button', { class: 'btn', title: 'Wstaw ponownie aktualne dane ucznia i zespołu do części lokalnych', onclick: async () => { for (const sec of d.sections) if (sec.local) sec.content = PRIV.fill(CAT.localSection(t.id, sec.key, Agent.ctx(s)), s, Agent.fillCtx()); await saveDoc(s.id, t.id, d); toast('Wstawiono aktualne dane', 'success', 1500); render(); } }, iconEl('refresh', 13), 'Odśwież dane'),
-      !t.noAi && state.settings.ai.provider !== 'offline' ? h('button', { class: 'btn', disabled: b ? true : null, onclick: () => regenerateDoc(s, t.id) }, b ? spinner(12) : iconEl('sparkles', 13), b ? 'Opracowuję…' : 'Opracuj z AI') : null,
+      !t.noAi ? h('button', { class: 'btn', disabled: b ? true : null, onclick: () => regenerateDoc(s, t.id) }, b ? spinner(12) : iconEl('sparkles', 13), b ? 'Opracowuję…' : 'Opracuj z AI') : null,
       h('button', { class: 'btn primary', onclick: (e) => busy(e.currentTarget, () => exportDoc(s, t.id), 'Eksportuję…') }, iconEl('download', 14), 'Eksportuj DOCX')),
     h('div', { class: 'page doc-page' },
       h('div', { class: 'doc-title' }, h('h2', null, t.title), h('div', { class: 'muted small' }, d.source === 'ai' ? 'Opracowano z pomocą AI – zweryfikuj i uzupełnij obserwacjami zespołu.' : 'Wersja wzorcowa z wbudowanej bazy wiedzy – uzupełnij lub opracuj z AI.')),
@@ -771,7 +783,7 @@ function viewPrivacy() {
             h('li', null, h('b', null, 'Dane osobowe zostają lokalnie. '), 'Imię, nazwisko (z odmianą i zdrobnieniami), PESEL, data i miejsce urodzenia, adres, rodzice, numer orzeczenia, poradnia, szkoła, nazwiska specjalistów, telefony i e-maile zastępują znaczniki {{…}}.'),
             h('li', null, h('b', null, 'Strażnik. '), isMobile() ? 'Przed każdym zapytaniem do AI tekst jest sprawdzany pod kątem danych wszystkich uczniów; wykrycie = blokada.' : 'Każde zapytanie przechodzi przez proces główny aplikacji, który sprawdza je pod kątem danych wszystkich uczniów; wykrycie = blokada. Okno aplikacji nie ma dostępu do internetu.'),
             h('li', null, h('b', null, 'Wyszukiwanie w sieci. '), 'Agent szuka wyłącznie wiedzy ogólnej (przepisy, metody) – bez danych ucznia.'),
-            h('li', null, h('b', null, 'Pełna lokalność (opcjonalnie). '), 'W Ustawieniach → AI możesz wybrać lokalny model (Ollama) – wtedy nic nie opuszcza komputera.')))),
+            h('li', null, h('b', null, 'Oficjalne programy, Twoje konto. '), 'ChatGPT, Gemini i Claude działają przez oficjalne programy producentów, zalogowane Twoim kontem – bez dostępu do plików na komputerze.')))),
       h('div', { class: 'card' }, h('div', { class: 'card-title' }, iconEl('search', 16), 'Sprawdź tekst strażnikiem'), test,
         h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', alignItems: 'center' } }, h('button', { class: 'btn', onclick: async () => { const l = await api.privacyCheck(test.value); out.replaceChildren(l.length ? h('div', { class: 'status-line bad' }, iconEl('warn', 14), 'Wykryto: ' + l.map((x) => `${x.kind} (${x.sample})`).join(', ')) : h('div', { class: 'status-line ok' }, iconEl('checkCircle', 14), 'Brak danych osobowych uczniów.')); } }, iconEl('shield', 14), 'Sprawdź')), out),
       h('div', { class: 'card' }, h('div', { class: 'card-title' }, iconEl('list', 16), `Dziennik wysyłek do AI (${state.outbox.length})`, h('div', { class: 'spacer' }), h('button', { class: 'btn plain sm', onclick: async () => { await loadState(); rerender(); } }, iconEl('refresh', 12), 'Odśwież')),
@@ -794,7 +806,7 @@ function viewSettings() {
   const body = { school: settingsSchool, ai: settingsAi, agent: settingsAgent, general: settingsGeneral }[state.settingsTab]();
   return h('div', null,
     toolbar('Ustawienia'),
-    h('div', { class: 'page' }, h('div', { class: 'settings-tabs' }, segmented(tabs, state.settingsTab, (v) => { state.settingsTab = v; render(); })), body));
+    h('div', { class: 'page' }, h('div', { class: 'settings-tabs' }, segmented(tabs, state.settingsTab, (v) => { state.settingsTab = v; render(); if (v === 'ai' && !isMobile()) refreshAccounts(); })), body));
 }
 
 function textInput(value, onSave, attrs = {}) {
@@ -822,112 +834,316 @@ function settingsSchool() {
         h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: async () => { team.push({ name: '', role: '' }); state.settings.team = team; render(); } }, iconEl('plus', 12), 'Dodaj osobę')))));
 }
 
-function accountCard() {
-  const C = state.claude;
-  const st = C.status;
-  const wrap = h('div', { class: 'account' });
-  if (!st) { wrap.append(h('div', { class: 'acc-row' }, spinner(18), h('span', { class: 'muted' }, 'Sprawdzam połączenie z kontem Claude…'))); return wrap; }
-  const logo = (cls) => h('div', { class: 'acc-logo ' + (cls || ''), html: icon(st.loggedIn ? 'checkCircle' : 'person', 24) });
-  if (st.loggedIn) {
-    wrap.append(h('div', { class: 'acc-row' }, logo('ok'),
-      h('div', { style: { flex: 1 } }, h('div', { class: 'acc-title' }, 'Połączono z kontem Claude'), h('div', { class: 'muted small' }, [st.email, st.plan ? `plan ${st.plan}` : null].filter(Boolean).join(' · ') || 'Aplikacja korzysta z Twojego planu Claude.')),
-      h('button', { class: 'btn', onclick: (e) => busy(e.currentTarget, async () => { try { toast(await api.testAi(), 'success', 5000); } catch (er) { errToast(er); } }, 'Testuję…') }, iconEl('bolt', 14), 'Testuj'),
-      h('button', { class: 'btn danger', onclick: async () => { try { C.status = await api.claudeLogout(); render(); } catch (er) { errToast(er); } } }, 'Wyloguj')));
+// ───────────────────────── KONTA AI ─────────────────────────
+// Trzy konta, jedno pod drugim. Domyślnie darmowe: ChatGPT i Google Gemini. Claude wymaga planu Pro.
+const ACCOUNTS = [
+  {
+    id: 'codex', name: 'ChatGPT', vendor: 'OpenAI', program: 'Codex CLI', icon: 'sparkles', grad: 'linear-gradient(145deg, #1fc485, #0a7d55)', free: true,
+    plan: 'Wystarczy darmowe konto ChatGPT',
+    blurb: 'Modele GPT od OpenAI. Logujesz się na stronie OpenAI tym samym kontem co w ChatGPT.',
+    signup: 'https://chatgpt.com', dataUrl: 'https://chatgpt.com/#settings/DataControls',
+    install: { win: 'powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"', unix: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' },
+    login: 'codex login', loginHint: 'Otworzy się strona logowania OpenAI – zaloguj się kontem ChatGPT.'
+  },
+  {
+    id: 'gemini', name: 'Google Gemini', vendor: 'Google', program: 'Antigravity CLI', icon: 'brain', grad: 'linear-gradient(145deg, #4f8cff, #8a5cff)', free: true,
+    plan: 'Wystarczy darmowe konto Google (Gmail)',
+    blurb: 'Modele Gemini od Google. Logujesz się na stronie Google swoim prywatnym kontem (Gmail).',
+    signup: 'https://accounts.google.com/signup', dataUrl: 'https://myaccount.google.com/data-and-privacy',
+    install: { win: 'powershell -ExecutionPolicy ByPass -c "irm https://antigravity.google/cli/install.ps1 | iex"', unix: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
+    login: 'agy', loginHint: 'Uruchom program – otworzy się strona logowania Google. Po zalogowaniu wpisz /exit i naciśnij Enter.'
+  },
+  {
+    id: 'claude-code', name: 'Claude', vendor: 'Anthropic', program: 'Claude Code', icon: 'speech', grad: 'linear-gradient(145deg, #d97757, #b9532f)', free: false,
+    plan: 'Wymaga płatnego planu Claude Pro lub Max',
+    blurb: 'Modele Claude od Anthropic. Darmowe konto Claude nie obejmuje programu Claude Code.',
+    signup: 'https://claude.ai/upgrade', dataUrl: 'https://claude.ai/settings/data-privacy-controls',
+    install: { win: 'powershell -ExecutionPolicy ByPass -c "irm https://claude.ai/install.ps1 | iex"', unix: 'curl -fsSL https://claude.ai/install.sh | bash' },
+    login: 'claude auth login', loginHint: 'Otworzy się strona logowania Claude – zaloguj się kontem z planem Pro lub Max.'
+  }
+];
+const accDef = (id) => ACCOUNTS.find((a) => a.id === id) || { id, name: id, vendor: '', program: id };
+function accUi(id) { return (state.acc[id] = state.acc[id] || { installing: false, log: '', login: null, guide: false }); }
+const isWinPlatform = () => state.info && state.info.platform === 'win32';
+
+async function refreshAccounts(ids = ACCOUNTS.map((a) => a.id)) {
+  await Promise.all(ids.map(async (id) => {
+    try { state.accounts[id] = await api.accountStatus(id); } catch (e) { state.accounts[id] = { id, installed: false, loggedIn: false }; }
+  }));
+  await syncConnected();
+  if (state.view === 'settings' || state.view === 'dashboard') { if (!isTyping()) rerender(); } else renderSidebar();
+}
+
+// Ustawienia „połączone konta” (do przełączania przy limicie) zgodne z faktycznym stanem kont.
+async function syncConnected() {
+  const ai = state.settings.ai;
+  const conn = { ...(ai.connected || {}) };
+  const patch = {};
+  for (const d of ACCOUNTS) {
+    const st = state.accounts[d.id];
+    if (!st) continue;
+    if (!!conn[d.id] !== !!st.loggedIn) { conn[d.id] = !!st.loggedIn; patch.connected = { ...(patch.connected || {}), [d.id]: !!st.loggedIn }; }
+  }
+  if (ai.provider !== 'api' && !conn[ai.provider]) {
+    const next = ACCOUNTS.find((d) => conn[d.id]);
+    if (next) patch.provider = next.id;
+  }
+  if (Object.keys(patch).length) await saveSettings({ ai: patch }, true);
+}
+
+function copyText(t) {
+  try { navigator.clipboard.writeText(t); toast('Skopiowano', 'success', 1400); } catch (_) { toast('Zaznacz i skopiuj tekst ręcznie', 'info'); }
+}
+
+function cmdBox(text) {
+  return h('div', { class: 'cmd-box' }, h('code', null, text), h('button', { class: 'btn sm', onclick: () => copyText(text) }, iconEl('copy', 12), 'Kopiuj'));
+}
+
+function accLogo(def, ok) {
+  return h('div', { class: 'acc-logo', style: { background: def.grad } }, h('span', { html: icon(def.icon, 22) }), ok ? h('span', { class: 'acc-badge', html: icon('check', 10) }) : null);
+}
+
+function accountCard(def) {
+  const st = state.accounts[def.id];
+  const A = accUi(def.id);
+  const ai = state.settings.ai;
+  const active = ai.provider === def.id;
+  const connected = !!(st && st.loggedIn);
+  const chips = [
+    def.free ? h('span', { class: 'chip green' }, 'bezpłatnie') : h('span', { class: 'chip orange' }, 'płatny plan'),
+    active && connected ? h('span', { class: 'chip blue' }, 'używany przez agenta') : null
+  ];
+  const head = (sub, ...buttons) => h('div', { class: 'acc-row' }, accLogo(def, connected),
+    h('div', { style: { flex: 1, minWidth: 0 } }, h('div', { class: 'acc-title' }, def.name, ...chips), h('div', { class: 'muted small' }, sub)),
+    ...buttons);
+  const wrap = h('div', { class: 'account' + (active && connected ? ' active' : '') });
+
+  if (!st) { wrap.append(head('Sprawdzam połączenie…', spinner(16))); return wrap; }
+
+  if (A.installing) {
+    wrap.append(head(`Instaluję ${def.program} od ${def.vendor}… (ok. 1 minuty)`, spinner(18)),
+      h('pre', { class: 'acc-log', 'data-id': def.id }, (A.log || '').split('\n').slice(-6).join('\n')));
     return wrap;
   }
-  if (!st.installed) {
-    wrap.append(h('div', { class: 'acc-row' }, logo(),
-      h('div', { style: { flex: 1 } }, h('div', { class: 'acc-title' }, 'Połącz aplikację ze swoim kontem Claude'), h('div', { class: 'muted small' }, 'Jednorazowo zainstaluję oficjalny program Claude Code od Anthropic (ok. 1 minuty), a potem otworzę stronę logowania Claude.')),
-      h('button', { class: 'btn primary lg', disabled: C.installing || null, onclick: installAndLogin }, C.installing ? spinner(14) : iconEl('upload', 15), C.installing ? 'Instaluję…' : 'Zainstaluj i połącz')));
-    if (C.installing || C.log) wrap.append(h('pre', { class: 'acc-log' }, (C.log || '').split('\n').slice(-6).join('\n')));
+
+  if (A.login) { wrap.append(head(def.plan), loginPanel(def, A.login)); return wrap; }
+
+  if (connected) {
+    const who = [st.email, st.plan ? `plan ${st.plan}` : null, st.method ? `logowanie: ${st.method}` : null].filter(Boolean).join(' · ');
+    wrap.append(head(`Połączono${who ? ' · ' + who : ''}`,
+      !active ? h('button', { class: 'btn', onclick: async () => { await saveSettings({ ai: { provider: def.id } }, true); toast(`Agent korzysta teraz z konta ${def.name}`, 'success'); rerender(); } }, 'Używaj') : null,
+      h('button', { class: 'btn', onclick: (e) => busy(e.currentTarget, async () => { try { toast(await api.testAi(def.id), 'success', 6000); } catch (er) { errToast(er); } }, 'Testuję…') }, iconEl('bolt', 13), 'Testuj'),
+      h('button', { class: 'btn danger', onclick: () => disconnectAccount(def) }, 'Odłącz')));
     return wrap;
   }
-  const L = C.login;
-  if (!L) {
-    wrap.append(h('div', { class: 'acc-row' }, logo(),
-      h('div', { style: { flex: 1 } }, h('div', { class: 'acc-title' }, 'Zaloguj się swoim kontem Claude'), h('div', { class: 'muted small' }, 'Otworzy się strona logowania Claude w przeglądarce – zaloguj się tak samo jak na claude.ai.')),
-      h('button', { class: 'btn primary lg', onclick: startLogin }, iconEl('key', 15), 'Zaloguj się')));
-    return wrap;
-  }
-  const code = h('input', { class: 'input', style: { flex: 1 }, placeholder: 'Wklej kod ze strony logowania (jeśli się pojawił)' });
-  wrap.append(
-    h('div', { class: 'acc-row' }, h('div', { class: 'acc-logo' }, spinner(20)),
-      h('div', { style: { flex: 1 } }, h('div', { class: 'acc-title' }, 'Czekam na zalogowanie w przeglądarce…'), h('div', { class: 'muted small' }, 'Po zalogowaniu na stronie Claude aplikacja połączy się sama.')),
-      h('button', { class: 'btn', onclick: async () => { await api.claudeCancel(); C.login = null; render(); } }, 'Anuluj')),
-    h('div', { class: 'acc-sub' },
-      L.url ? h('button', { class: 'btn plain sm', onclick: () => api.openExternal(L.url) }, iconEl('globe', 12), 'Przeglądarka się nie otworzyła? Otwórz stronę logowania') : null,
-      h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } }, code,
-        h('button', { class: 'btn primary', onclick: async () => { if (!code.value.trim()) return; try { await api.claudeCode(code.value); toast('Przekazano kod – trwa łączenie…', 'info', 3000); } catch (er) { errToast(er); } } }, 'Zatwierdź kod'))));
+
+  wrap.append(head(`${def.plan}. ${st.installed ? `Program ${def.program} jest zainstalowany – wystarczy się zalogować.` : def.blurb}`,
+    h('button', { class: 'btn primary', onclick: () => connectAccount(def) }, iconEl('key', 13), 'Połącz')));
+  if (A.guide) wrap.append(guidePanel(def));
+  else wrap.append(h('div', { class: 'acc-sub' }, h('div', { class: 'acc-links', style: { marginTop: 0 } },
+    h('button', { class: 'btn plain sm', onclick: () => { A.guide = true; rerender(); } }, iconEl('list', 12), 'Poprowadź mnie krok po kroku'),
+    h('button', { class: 'btn plain sm', onclick: () => api.openExternal(def.signup) }, iconEl('globe', 12), def.free ? 'Nie mam konta – załóż bezpłatnie' : 'Plany Claude'))));
   return wrap;
 }
 
-async function refreshClaude() {
-  try { state.claude.status = await api.claudeStatus(); } catch (e) { state.claude.status = { installed: false, loggedIn: false }; }
-  if (state.view === 'settings' || state.view === 'dashboard') render(); else renderSidebar();
+function loginPanel(def, L) {
+  const A = accUi(def.id);
+  const cancel = h('button', { class: 'btn', onclick: async () => { await api.accountCancel(def.id).catch(() => {}); A.login = null; rerender(); } }, 'Anuluj');
+  const waiting = (title, sub) => h('div', { class: 'acc-row acc-wait' }, h('div', { class: 'acc-spin' }, spinner(18)), h('div', { style: { flex: 1 } }, h('div', { class: 'acc-title' }, title), h('div', { class: 'muted small' }, sub)), cancel);
+
+  if (L.stage === 'terminal' || L.mode === 'terminal') {
+    return h('div', { class: 'acc-sub' },
+      waiting('Logowanie w okienku terminala…', def.id === 'gemini'
+        ? 'Otworzyłem małe okno logowania i stronę Google w przeglądarce. Zaloguj się kontem Google. Jeśli strona pokaże kod – wklej go w okienku terminala i naciśnij Enter. Aplikacja połączy się sama.'
+        : `Otworzyłem okno logowania ${def.name}. Zaloguj się w przeglądarce; jeśli strona pokaże kod – wklej go w okienku i naciśnij Enter.`),
+      h('p', { class: 'muted small', style: { marginTop: '8px' } }, 'Nie widzisz okienka? Sprawdź pasek zadań albo wybierz „Poprowadź mnie krok po kroku”.'));
+  }
+
+  if (L.stage === 'device' || L.mode === 'device') {
+    return h('div', { class: 'acc-sub' },
+      waiting('Logowanie kodem…', 'Otwórz stronę OpenAI, zaloguj się i wpisz poniższy kod. Aplikacja połączy się sama.'),
+      h('div', { class: 'device-box' },
+        h('div', null, h('div', { class: 'muted small' }, '1. Otwórz stronę'), h('button', { class: 'btn sm', disabled: L.url ? null : true, onclick: () => api.openExternal(L.url) }, iconEl('globe', 12), L.url ? 'Otwórz stronę logowania' : 'czekam na adres…')),
+        h('div', null, h('div', { class: 'muted small' }, '2. Wpisz kod'), L.code ? h('div', { class: 'device-code' }, L.code, h('button', { class: 'btn sm', onclick: () => copyText(L.code) }, iconEl('copy', 12), 'Kopiuj')) : spinner(14))));
+  }
+
+  const parts = [waiting('Czekam na zalogowanie w przeglądarce…', `${def.loginHint} Aplikacja połączy się sama.`)];
+  const links = [];
+  if (L.url) links.push(h('button', { class: 'btn plain sm', onclick: () => api.openExternal(L.url) }, iconEl('globe', 12), 'Przeglądarka się nie otworzyła? Otwórz stronę logowania'));
+  if (def.id === 'codex') links.push(h('button', { class: 'btn plain sm', onclick: () => startAccountLogin(def, 'device') }, iconEl('key', 12), 'Nie działa? Zaloguj się kodem'));
+  if (links.length) parts.push(h('div', { class: 'acc-links' }, links));
+  if (def.id === 'claude-code') {
+    const code = h('input', { class: 'input', style: { flex: 1 }, placeholder: 'Wklej kod ze strony logowania (jeśli się pojawił)' });
+    parts.push(h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } }, code,
+      h('button', { class: 'btn primary', onclick: async () => { if (!code.value.trim()) return; try { await api.accountCode(def.id, code.value); toast('Przekazano kod – trwa łączenie…', 'info', 3000); } catch (er) { errToast(er); } } }, 'Zatwierdź kod')));
+  }
+  return h('div', { class: 'acc-sub' }, parts);
 }
 
-async function installAndLogin() {
-  const C = state.claude;
-  C.installing = true; C.log = ''; render();
+function guidePanel(def) {
+  const A = accUi(def.id);
+  const win = isWinPlatform();
+  const st = state.accounts[def.id] || {};
+  const step = (n, title, body) => h('div', { class: 'guide-step' + (n === 3 && st.installed ? ' done' : '') },
+    h('div', { class: 'guide-num' }, n === 3 && st.installed ? h('span', { html: icon('check', 12) }) : String(n)),
+    h('div', { style: { flex: 1, minWidth: 0 } }, h('div', { class: 'guide-title' }, title), body || null));
+  return h('div', { class: 'acc-guide' },
+    h('div', { class: 'guide-head' }, h('b', null, `Połączenie z ${def.name} krok po kroku`), h('div', { class: 'spacer' }), h('button', { class: 'btn plain sm', onclick: () => { A.guide = false; rerender(); } }, 'Zwiń')),
+    step(1, def.free ? `Załóż bezpłatne konto ${def.vendor}, jeśli go nie masz.` : 'Upewnij się, że masz plan Claude Pro lub Max.', h('button', { class: 'btn sm', onclick: () => api.openExternal(def.signup) }, iconEl('globe', 12), 'Otwórz stronę')),
+    step(2, win ? 'Otwórz PowerShell: kliknij prawym przyciskiem menu Start i wybierz „Terminal”.' : 'Otwórz Terminal (Ctrl+Alt+T).'),
+    step(3, st.installed ? `${def.program} jest już zainstalowany.` : `Wklej polecenie instalacji ${def.program} i naciśnij Enter:`, st.installed ? null : cmdBox(win ? def.install.win : def.install.unix)),
+    step(4, win ? 'Zamknij i otwórz Terminal ponownie, a potem wpisz polecenie logowania:' : 'Wpisz polecenie logowania:', h('div', null, cmdBox(def.login), h('div', { class: 'muted small', style: { marginTop: '4px' } }, def.loginHint))),
+    step(5, 'Wróć tutaj i sprawdź połączenie.', h('div', { class: 'guide-actions' },
+      h('button', { class: 'btn primary sm', onclick: (e) => busy(e.currentTarget, () => checkAccount(def), 'Sprawdzam…') }, iconEl('checkCircle', 12), 'Sprawdź połączenie'),
+      st.installed ? h('button', { class: 'btn sm', onclick: () => startAccountLogin(def, 'terminal') }, 'Otwórz logowanie w okienku') : null,
+      h('button', { class: 'btn plain sm', onclick: async () => { try { const r = await api.accountBrowse(def.id); if (r) { state.accounts[def.id] = r; rerender(); } } catch (er) { errToast(er); } } }, iconEl('folder', 12), 'Wskaż program…'))));
+}
+
+async function checkAccount(def) {
+  await refreshAccounts([def.id]);
+  let st = state.accounts[def.id];
+  if (st && st.installed && !st.loggedIn && def.id === 'gemini') {
+    // Antigravity CLI nie ma polecenia „status” – krótkie zapytanie testowe potwierdza logowanie
+    try { await api.testAi('gemini'); await loadState(); await refreshAccounts(['gemini']); st = state.accounts.gemini; } catch (_) { /* niezalogowany */ }
+  }
+  if (!st || !st.installed) toast(`Nie znaleziono programu ${def.program}. Zainstaluj go (krok 3) albo wskaż jego plik.`, 'error', 7000);
+  else if (!st.loggedIn) toast(`${def.program} jest zainstalowany, ale nie jesteś zalogowany (krok 4).`, 'info', 7000);
+  else { accUi(def.id).guide = false; toast(`Połączono z kontem ${def.name}`, 'success'); rerender(); }
+}
+
+function connectAccount(def) {
+  const consent = (state.settings.ai.consent || {})[def.id];
+  if (consent) return runConnect(def);
+  const chk = h('input', { type: 'checkbox' });
+  const goBtn = h('button', { class: 'btn primary', disabled: true }, iconEl('bolt', 13), (state.accounts[def.id] || {}).installed ? 'Połącz' : 'Zainstaluj i połącz');
+  chk.addEventListener('change', () => { goBtn.disabled = !chk.checked; });
+  const installed = (state.accounts[def.id] || {}).installed;
+  let sh = null;
+  const guideBtn = h('button', { class: 'btn', onclick: () => { sh.close(); accUi(def.id).guide = true; rerender(); } }, iconEl('list', 13), 'Poprowadź mnie krok po kroku');
+  sh = sheet({
+    title: `Połącz z kontem ${def.name}`,
+    subtitle: def.plan,
+    body: h('div', { class: 'consent' },
+      h('p', null, `Do połączenia potrzebny jest oficjalny, bezpłatny program ${def.program} od ${def.vendor}. Mogę zrobić wszystko za Ciebie albo poprowadzić Cię krok po kroku.`),
+      h('div', { class: 'consent-box' },
+        h('div', { class: 'consent-title' }, iconEl('wand', 14), 'Zrób to za mnie'),
+        h('ol', { class: 'steps-list' },
+          installed ? null : h('li', null, `Pobiorę i zainstaluję ${def.program} z oficjalnej strony ${def.vendor} – do Twojego folderu użytkownika, bez uprawnień administratora (ok. 1 minuty).`),
+          h('li', null, def.id === 'gemini' ? 'Otworzę małe okienko logowania i stronę Google w przeglądarce – zalogujesz się swoim kontem Google.' : `Otworzę stronę logowania ${def.vendor} w przeglądarce – zalogujesz się swoim kontem.`),
+          h('li', null, 'Sprawdzę połączenie i ustawię to konto dla agenta.')),
+        h('label', { class: 'consent-check' }, chk, h('span', null, `Zgadzam się, aby aplikacja ${installed ? '' : `zainstalowała ${def.program} i `}przeprowadziła logowanie w moim imieniu.`))),
+      h('div', { class: 'consent-note' }, iconEl('shield', 14), h('div', null,
+        h('b', null, 'Twoje dane. '), `Hasło wpisujesz tylko na stronie ${def.vendor} – aplikacja go nie widzi i nie przechowuje. Do ${def.vendor} trafia wyłącznie tekst bez danych osobowych uczniów (po pseudonimizacji, sprawdzony przez strażnika). `,
+        def.free ? 'Na darmowych kontach dostawca może wykorzystywać przesłane treści do ulepszania modeli – możesz to wyłączyć w ' : 'Możesz sprawdzić ',
+        h('a', { href: '#', onclick: (e) => { e.preventDefault(); api.openExternal(def.dataUrl); } }, 'ustawieniach prywatności konta'), '.')),
+      h('div', { class: 'consent-actions' }, guideBtn, h('div', { class: 'spacer' }), goBtn))
+  });
+  goBtn.addEventListener('click', async () => {
+    sh.close();
+    await saveSettings({ ai: { consent: { [def.id]: new Date().toISOString() } } }, true);
+    runConnect(def);
+  });
+}
+
+async function runConnect(def) {
+  const A = accUi(def.id);
+  A.guide = false;
+  let st = state.accounts[def.id];
   try {
-    C.status = await api.claudeInstall();
-    C.installing = false; render();
-    if (C.status.installed && !C.status.loggedIn) await startLogin();
-  } catch (e) { C.installing = false; errToast(e); render(); }
+    if (!st || !st.installed) {
+      A.installing = true; A.log = ''; rerender();
+      st = state.accounts[def.id] = await api.accountInstall(def.id);
+      A.installing = false;
+    }
+    if (st.loggedIn) { await syncConnected(); rerender(); return; }
+    await startAccountLogin(def, 'auto');
+  } catch (e) { A.installing = false; A.login = null; errToast(e); rerender(); }
 }
 
-async function startLogin() {
-  const C = state.claude;
-  try { C.login = { stage: 'start' }; render(); await api.claudeLogin(); await loadState(); } catch (e) { C.login = null; errToast(e); render(); }
+async function startAccountLogin(def, mode) {
+  const A = accUi(def.id);
+  try {
+    if (A.login) await api.accountCancel(def.id).catch(() => {});
+    A.login = { stage: 'start', mode: def.id === 'gemini' ? 'terminal' : mode };
+    rerender();
+    await api.accountLogin(def.id, mode);
+  } catch (e) { A.login = null; errToast(e); rerender(); }
 }
 
-function settingsAi() {
-  const s = state.settings;
+function disconnectAccount(def) {
+  sheet({
+    title: `Odłączyć konto ${def.name}?`,
+    body: h('p', { class: 'muted' }, def.id === 'gemini'
+      ? 'Aplikacja przestanie korzystać z tego konta. Aby całkowicie wylogować program Antigravity CLI, uruchom w terminalu „agy” i wpisz /logout.'
+      : `Program ${def.program} zostanie wylogowany z Twojego konta. Dokumenty i dane uczniów pozostaną bez zmian.`),
+    actions: [{ label: 'Anuluj' }, { label: 'Odłącz', kind: 'danger', onClick: async () => { try { state.accounts[def.id] = await api.accountLogout(def.id); await loadState(); rerender(); } catch (e) { errToast(e); } } }]
+  });
+}
+
+function aiTestRow() {
   const status = h('div', { class: 'status-line' });
   const testBtn = h('button', { class: 'btn' }, iconEl('bolt', 14), 'Testuj połączenie');
   testBtn.addEventListener('click', () => busy(testBtn, async () => {
     status.className = 'status-line'; status.replaceChildren(spinner(12), ' Łączę…');
     try { const r = await api.testAi(); status.className = 'status-line ok'; status.replaceChildren(iconEl('checkCircle', 14), r); } catch (e) { status.className = 'status-line bad'; status.replaceChildren(iconEl('warn', 14), e.message); }
   }, 'Testuję…'));
-  const keyInput = h('input', { class: 'input', type: 'password', style: { width: '280px' }, placeholder: state.hasApiKey ? '•••••••• (zapisany)' : 'sk-ant-…' });
-  const providers = [
-    !isMobile() ? { value: 'claude-code', label: 'Konto Claude' } : null,
-    { value: 'api', label: 'Klucz API' },
-    { value: 'ollama', label: 'Lokalny model' },
-    { value: 'offline', label: 'Bez AI' }
-  ].filter(Boolean);
-  const p = isMobile() && s.ai.provider === 'claude-code' ? 'api' : s.ai.provider;
-  const hint = {
-    'claude-code': 'Oficjalny program Claude Code na tym komputerze, zalogowany Twoim kontem Claude (Pro/Max). Do Claude trafia tylko zanonimizowany tekst.',
-    api: 'Klucz z platform.claude.com, rozliczany za zużycie. Do Claude trafia tylko zanonimizowany tekst.',
-    ollama: 'Model AI uruchomiony na tym komputerze przez Ollama – żadne dane nie opuszczają urządzenia. Wymaga mocnego komputera (zalecane 16 GB RAM).',
-    offline: 'Dokumenty powstają wyłącznie z wbudowanej bazy wiedzy – bez internetu.'
-  }[p];
-  return h('div', null,
-    group('Sposób działania agenta', [row('Silnik AI', segmented(providers, p, async (v) => { await saveSettings({ ai: { provider: v } }, true); if (v === 'claude-code') refreshClaude(); render(); }), { icon: 'cpu', color: 'var(--accent)' })], hint),
-    p === 'claude-code' ? h('div', null,
-      h('div', { class: 'group' }, h('h3', { class: 'group-title' }, 'Konto Claude'), h('div', { class: 'group-body' }, accountCard()),
-        h('p', { class: 'group-footer' }, 'Logujesz się na oficjalnej stronie Claude – aplikacja nie widzi Twojego hasła. Claude Code działa bez dostępu do plików, tylko z wyszukiwaniem w internecie.')),
-      group('Model', [
-        row('Model Claude', select([{ value: 'sonnet', label: 'Sonnet (zalecany)' }, { value: 'opus', label: 'Opus (najdokładniejszy)' }, { value: 'haiku', label: 'Haiku (najszybszy)' }], s.ai.model, (v) => saveSettings({ ai: { model: v } })), { icon: 'sparkles', color: 'var(--purple)' }),
-        row('Program Claude Code', h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, state.claudePath ? h('span', { class: 'path' }, state.claudePath) : h('span', { class: 'muted small' }, 'nie znaleziono'), h('button', { class: 'btn sm', onclick: async () => { try { const r = await api.browseClaude(); if (r) { await loadState(); refreshClaude(); } } catch (e) { errToast(e); } } }, 'Wskaż…')), { icon: 'folder', color: 'var(--orange)' })
-      ])) : null,
-    p === 'api' ? group('Klucz API', [
-      row('Klucz', h('div', { style: { display: 'flex', gap: '6px' } }, keyInput, h('button', { class: 'btn', onclick: async () => { try { state.hasApiKey = await api.setApiKey(keyInput.value); keyInput.value = ''; toast(state.hasApiKey ? 'Zapisano klucz' : 'Usunięto klucz', 'success'); render(); } catch (e) { errToast(e); } } }, 'Zapisz')), { icon: 'key', color: 'var(--green)' }),
-      row('Model', select([{ value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (zalecany)' }, { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' }, { value: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' }], s.ai.apiModel, (v) => saveSettings({ ai: { apiModel: v } })), { icon: 'sparkles', color: 'var(--purple)' }),
-      row('Pobierz klucz', h('button', { class: 'btn sm', onclick: () => api.openExternal('https://platform.claude.com/settings/keys') }, 'platform.claude.com'), { icon: 'globe', color: 'var(--teal)' })
-    ], isMobile() ? 'Klucz jest przechowywany w prywatnej pamięci aplikacji.' : 'Klucz jest zaszyfrowany systemowym magazynem haseł.') : null,
-    p === 'ollama' ? group('Lokalny model (Ollama)', [
-      row('Adres', textInput(s.ai.ollamaUrl, (v) => saveSettings({ ai: { ollamaUrl: v } }), { width: '240px' }), { icon: 'globe', color: 'var(--teal)', hint: 'Tylko adres 127.0.0.1/localhost jest traktowany jako lokalny.' }),
-      row('Model', textInput(s.ai.ollamaModel, (v) => saveSettings({ ai: { ollamaModel: v } }), { width: '200px' }), { icon: 'cpu', color: 'var(--purple)', hint: 'np. qwen2.5:14b, gemma3:12b, llama3.1:8b – pobierz: ollama pull <model>' }),
-      row('Pobierz Ollama', h('button', { class: 'btn sm', onclick: () => api.openExternal('https://ollama.com/download') }, 'ollama.com'), { icon: 'download', color: 'var(--green)' })
-    ], 'Lokalny model nie przeszukuje internetu – agent użyje wbudowanej bazy wiedzy.') : null,
-    p !== 'offline' ? group('Wiedza z internetu', [
-      row('Wyszukiwanie wiedzy specjalistycznej', toggle(s.ai.useWebSearch, (v) => saveSettings({ ai: { useWebSearch: v } }, true)), { icon: 'globe', color: 'var(--teal)', hint: 'Agent sprawdza aktualne przepisy, podstawy programowe i metody pracy (bez danych ucznia).' })
-    ]) : null,
-    p !== 'offline' ? h('div', { class: 'group', style: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } }, testBtn, status) : null);
+  return h('div', { class: 'group', style: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } }, testBtn, status);
 }
 
+function apiKeyRows() {
+  const s = state.settings;
+  const keyInput = h('input', { class: 'input', type: 'password', style: { width: '260px' }, placeholder: state.hasApiKey ? '•••••••• (zapisany)' : 'sk-ant-…' });
+  return [
+    row('Klucz', h('div', { style: { display: 'flex', gap: '6px' } }, keyInput, h('button', { class: 'btn', onclick: async () => { try { state.hasApiKey = await api.setApiKey(keyInput.value); keyInput.value = ''; toast(state.hasApiKey ? 'Zapisano klucz' : 'Usunięto klucz', 'success'); rerender(); } catch (e) { errToast(e); } } }, 'Zapisz')), { icon: 'key', color: 'var(--green)' }),
+    row('Model', select([{ value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (zalecany)' }, { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' }, { value: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' }], s.ai.apiModel, (v) => saveSettings({ ai: { apiModel: v } })), { icon: 'sparkles', color: 'var(--purple)' }),
+    row('Pobierz klucz', h('button', { class: 'btn sm', onclick: () => api.openExternal('https://platform.claude.com/settings/keys') }, 'platform.claude.com'), { icon: 'globe', color: 'var(--teal)' })
+  ];
+}
+
+function settingsAi() {
+  const s = state.settings;
+  const webRow = row('Wyszukiwanie wiedzy specjalistycznej', toggle(s.ai.useWebSearch, (v) => saveSettings({ ai: { useWebSearch: v } }, true)), { icon: 'globe', color: 'var(--teal)', hint: 'Agent sprawdza aktualne przepisy, podstawy programowe i metody pracy (bez danych ucznia).' });
+
+  if (isMobile()) {
+    return h('div', null,
+      group('Klucz API Claude', apiKeyRows(), 'Na telefonie i tablecie agent korzysta z klucza API Claude (rozliczanego za zużycie). Klucz jest przechowywany w prywatnej pamięci aplikacji.'),
+      group('Wiedza z internetu', [webRow]),
+      aiTestRow());
+  }
+
+  const anyConnected = ACCOUNTS.some((d) => state.accounts[d.id] && state.accounts[d.id].loggedIn);
+  const usingApi = s.ai.provider === 'api';
+  return h('div', null,
+    h('section', { class: 'group' },
+      h('h3', { class: 'group-title' }, 'Konta AI – połącz jedno lub kilka'),
+      h('div', { class: 'group-body acc-list' }, ACCOUNTS.map(accountCard)),
+      h('p', { class: 'group-footer' }, 'Domyślnie aplikacja korzysta z darmowych kont. Kliknij „Połącz” – za Twoją zgodą aplikacja zainstaluje oficjalny program producenta i otworzy logowanie, albo poprowadzi Cię krok po kroku. Programy działają bez dostępu do plików na komputerze; do AI trafia wyłącznie tekst bez danych osobowych uczniów.')),
+    usingApi ? h('div', { class: 'connect-banner card' }, iconEl('key', 18), h('div', { style: { flex: 1 } }, h('b', null, 'Agent korzysta z klucza API Claude'), h('div', { class: 'muted small' }, 'Zmienisz to w sekcji Zaawansowane albo klikając „Używaj” przy połączonym koncie.'))) : null,
+    group('Działanie agenta', [
+      row('Gdy skończy się limit, użyj kolejnego połączonego konta', toggle(s.ai.fallback !== false, (v) => saveSettings({ ai: { fallback: v } }, true)), { icon: 'refresh', color: 'var(--indigo)', hint: 'Darmowe konta mają limity dzienne lub tygodniowe. Po ich wyczerpaniu agent sam przełączy się na następne połączone konto z listy powyżej.' }),
+      webRow
+    ]),
+    anyConnected || usingApi ? aiTestRow() : null,
+    h('div', { class: 'group' }, h('button', { class: 'btn plain sm', onclick: () => { state.aiAdvanced = !state.aiAdvanced; rerender(); } }, iconEl(state.aiAdvanced ? 'chevronL' : 'chevronR', 12), state.aiAdvanced ? 'Ukryj ustawienia zaawansowane' : 'Ustawienia zaawansowane')),
+    state.aiAdvanced ? h('div', null,
+      group('Modele', [
+        row('ChatGPT', textInput(s.ai.codexModel, (v) => saveSettings({ ai: { codexModel: v } }), { width: '200px', placeholder: 'domyślny dla konta' }), { icon: 'sparkles', color: '#10a37f', hint: 'Zostaw puste – darmowe konto użyje dostępnego modelu.' }),
+        row('Google Gemini', textInput(s.ai.geminiModel, (v) => saveSettings({ ai: { geminiModel: v } }), { width: '200px', placeholder: 'automatyczny' }), { icon: 'brain', color: '#6b74ff', hint: 'Listę modeli pokazuje polecenie „agy models”.' }),
+        row('Claude', select([{ value: 'sonnet', label: 'Sonnet (zalecany)' }, { value: 'opus', label: 'Opus (najdokładniejszy)' }, { value: 'haiku', label: 'Haiku (najszybszy)' }], s.ai.model, (v) => saveSettings({ ai: { model: v } })), { icon: 'speech', color: '#d97757' })
+      ]),
+      group('Programy na tym komputerze', ACCOUNTS.map((d) => {
+        const st = state.accounts[d.id] || {};
+        return row(d.program, h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, st.path ? h('span', { class: 'path', style: { maxWidth: '300px' } }, st.path) : h('span', { class: 'muted small' }, 'nie znaleziono'),
+          h('button', { class: 'btn sm', onclick: async () => { try { const r = await api.accountBrowse(d.id); if (r) { state.accounts[d.id] = r; await syncConnected(); rerender(); } } catch (e) { errToast(e); } } }, 'Wskaż…')), { icon: 'folder', color: 'var(--orange)', hint: st.version || null });
+      })),
+      group('Klucz API Claude (płatny, rozliczany za zużycie)', [
+        ...apiKeyRows(),
+        row('Używaj klucza API zamiast konta', toggle(usingApi, async (v) => {
+          const next = v ? 'api' : (ACCOUNTS.find((d) => state.accounts[d.id] && state.accounts[d.id].loggedIn) || ACCOUNTS[0]).id;
+          await saveSettings({ ai: { provider: next } }, true); rerender();
+        }), { icon: 'cpu', color: 'var(--accent)' })
+      ], 'Klucz jest zaszyfrowany systemowym magazynem haseł.')) : null);
+}
 function settingsAgent() {
   const a = state.settings.agent;
   return h('div', null,
@@ -937,7 +1153,7 @@ function settingsAgent() {
       row('opracowuje wszystkie potrzebne dokumenty', toggle(a.autoGenerate, (v) => saveSettings({ agent: { autoGenerate: v } }, true)), { icon: 'doc', color: 'var(--accent)', hint: 'IPET, WOPFU, oceny funkcjonalne, programy zajęć i wskazówki dla rodziców.' })
     ]),
     !isMobile() ? group('Praca w tle', [
-      row('Działaj w tle po zamknięciu okna', toggle(a.runInBackground, (v) => saveSettings({ agent: { runInBackground: v } }, true)), { icon: 'bolt', color: 'var(--orange)', hint: 'Aplikacja zostaje w zasobniku i kończy rozpoczęte dokumenty.' }),
+      row('Działaj w tle po zamknięciu okna', toggle(a.runInBackground, (v) => saveSettings({ agent: { runInBackground: v } }, true)), { icon: 'bolt', color: 'var(--orange)', hint: a.runInBackground ? 'Po zamknięciu okna aplikacja zostaje w zasobniku i kończy rozpoczęte dokumenty. Całkowicie zamkniesz ją z menu ikony w zasobniku (Zakończ).' : 'Wyłączone: zamknięcie okna kończy pracę aplikacji. Przerwane dokumenty agent dokończy przy następnym uruchomieniu.' }),
       row('Powiadomienia', toggle(a.notifications, (v) => saveSettings({ agent: { notifications: v } }, true)), { icon: 'bell', color: 'var(--red)' })
     ]) : null);
 }

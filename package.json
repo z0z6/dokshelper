@@ -12,9 +12,11 @@
     "start": "electron .",
     "test": "node test/run-tests.js",
     "dist:linux": "electron-builder --linux AppImage --publish never",
-    "dist:win": "electron-builder --win portable --publish never",
+    "dist:win": "electron-builder --win nsis --publish never",
     "android:add": "cap add android",
-    "android:sync": "node scripts/copy-vendor.js && cap sync android"
+    "android:sync": "node scripts/copy-vendor.js && cap sync android",
+    "dist:win:store": "electron-builder --win appx --publish never",
+    "dist:win:portable": "electron-builder --win portable --publish never"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.10.0",
@@ -61,12 +63,38 @@
     },
     "win": {
       "target": [
-        "portable"
+        "nsis"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "legalTrademarks": "Asystent IPET"
     },
     "portable": {
       "artifactName": "Asystent-IPET-${version}-portable.exe"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "artifactName": "Asystent-IPET-${version}-instalator.${ext}",
+      "shortcutName": "Asystent IPET",
+      "uninstallDisplayName": "Asystent IPET",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true
+    },
+    "appx": {
+      "applicationId": "AsystentIPET",
+      "identityName": "z0z6.AsystentIPET",
+      "publisher": "CN=z0z6",
+      "publisherDisplayName": "z0z6",
+      "displayName": "Asystent IPET",
+      "backgroundColor": "#1565d8",
+      "languages": [
+        "pl-PL"
+      ],
+      "showNameOnTiles": true,
+      "artifactName": "Asystent-IPET-${version}-Microsoft-Store.${ext}"
     }
   },
   "desktopName": "asystent-ipet.desktop",

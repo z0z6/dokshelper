@@ -1,201 +1,245 @@
 'use strict';
-// Sposoby korzystania z AI (do chmury trafia wyłącznie tekst po pseudonimizacji,
-// sprawdzony przez strażnika prywatności w main.js):
-//  1) "claude-code" – oficjalny program Claude Code (CLI) zainstalowany na komputerze
-//     i zalogowany kontem użytkownika (Pro/Max). Aplikacja uruchamia go w trybie
-//     nieinteraktywnym (`claude -p`), więc korzysta z Twojego planu w sposób dozwolony
-//     przez Anthropic – bez wyciągania tokenów logowania.
-//  2) "api" – klucz API z platform.claude.com (rozliczany osobno, za zużycie).
-//  3) "ollama" – lokalny model na tym komputerze (http://127.0.0.1:11434) – nic nie wychodzi w sieć.
+// Sposoby korzystania z AI. Do chmury trafia wyłącznie tekst po pseudonimizacji,
+// sprawdzony przez strażnika prywatności w main.js. Obrazy orzeczeń nigdy nie są wysyłane.
+//
+// Konta (logowanie w przeglądarce, bez kluczy i bez wyciągania tokenów):
+//  1) "codex"       – ChatGPT (OpenAI) przez oficjalny program Codex CLI; działa na darmowym koncie ChatGPT.
+//  2) "gemini"      – Google Gemini przez oficjalny program Antigravity CLI (następca Gemini CLI);
+//                     działa na darmowym koncie Google.
+//  3) "claude-code" – Claude (Anthropic) przez oficjalny program Claude Code; wymaga planu Pro/Max.
+// Każdy program działa w pustym katalogu tymczasowym, bez narzędzi do plików i poleceń –
+// najwyżej z wyszukiwaniem w internecie (wiedza ogólna, bez danych ucznia).
+//  4) "api"         – klucz API Claude (rozliczany za zużycie) – opcja zaawansowana.
 
-const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { findBinary, run } = require('./cli-tools');
 
 const API_WEB_SEARCH_TOOL = { type: 'web_search_20250305', name: 'web_search', max_uses: 6 };
+const TIMEOUT = 12 * 60 * 1000;
 
-function candidatesForClaude() {
-  const home = os.homedir();
-  const list = [];
-  if (process.platform === 'win32') {
-    const appdata = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    list.push(
-      path.join(home, '.local', 'bin', 'claude.exe'),
-      path.join(appdata, 'npm', 'claude.cmd'),
-      path.join(local, 'Programs', 'claude', 'claude.exe'),
-      path.join(local, 'AnthropicClaude', 'claude.exe')
-    );
-  } else {
-    list.push(
-      path.join(home, '.local', 'bin', 'claude'),
-      path.join(home, '.claude', 'local', 'claude'),
-      path.join(home, '.npm-global', 'bin', 'claude'),
-      path.join(home, '.bun', 'bin', 'claude'),
-      '/usr/local/bin/claude',
-      '/usr/bin/claude',
-      '/opt/homebrew/bin/claude'
-    );
+// Definicje programów: polecenie, oficjalny instalator, typowe miejsca instalacji.
+const DEFS = {
+  codex: {
+    id: 'codex', cmd: 'codex', name: 'ChatGPT', vendor: 'OpenAI', program: 'Codex CLI',
+    install: { win: 'irm https://chatgpt.com/codex/install.ps1 | iex', unix: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' },
+    winPaths: ['{HOME}/.local/bin/codex.exe', '{LOCALAPPDATA}/Programs/OpenAI/Codex/bin/codex.exe', '{LOCALAPPDATA}/OpenAI/Codex/bin/codex.exe', '{HOME}/.codex/bin/codex.exe', '{APPDATA}/npm/codex.cmd'],
+    unixPaths: ['{HOME}/.local/bin/codex', '{HOME}/.codex/bin/codex', '/usr/local/bin/codex', '/opt/homebrew/bin/codex', '{HOME}/.npm-global/bin/codex'],
+    searchRoots: ['{HOME}/.codex/packages', '{LOCALAPPDATA}/Programs/OpenAI', '{LOCALAPPDATA}/OpenAI']
+  },
+  gemini: {
+    id: 'gemini', cmd: 'agy', name: 'Google Gemini', vendor: 'Google', program: 'Antigravity CLI',
+    install: { win: 'irm https://antigravity.google/cli/install.ps1 | iex', unix: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
+    winPaths: ['{LOCALAPPDATA}/agy/bin/agy.exe', '{HOME}/.local/bin/agy.exe'],
+    unixPaths: ['{HOME}/.local/bin/agy', '/usr/local/bin/agy', '/opt/homebrew/bin/agy'],
+    searchRoots: ['{LOCALAPPDATA}/agy']
+  },
+  'claude-code': {
+    id: 'claude-code', cmd: 'claude', name: 'Claude', vendor: 'Anthropic', program: 'Claude Code',
+    install: { win: 'irm https://claude.ai/install.ps1 | iex', unix: '(curl -fsSL https://claude.ai/install.sh || wget -qO- https://claude.ai/install.sh) | bash' },
+    winPaths: ['{HOME}/.local/bin/claude.exe', '{APPDATA}/npm/claude.cmd', '{LOCALAPPDATA}/Programs/claude/claude.exe', '{LOCALAPPDATA}/AnthropicClaude/claude.exe'],
+    unixPaths: ['{HOME}/.local/bin/claude', '{HOME}/.claude/local/claude', '{HOME}/.npm-global/bin/claude', '{HOME}/.bun/bin/claude', '/usr/local/bin/claude', '/usr/bin/claude', '/opt/homebrew/bin/claude'],
+    searchRoots: []
   }
-  // katalogi z PATH
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd'] : [''];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) list.push(path.join(dir, 'claude' + ext));
-  }
-  return [...new Set(list)];
+};
+const ACCOUNT_IDS = Object.keys(DEFS);
+
+const stripAnsi = (s) => String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+
+function aiError(message, code) { const e = new Error(message); if (code) e.code = code; return e; }
+
+// Rozpoznanie typowych błędów programów (limit darmowego planu, brak logowania).
+const RX_LIMIT = /usage limit|rate.?limit|limit reached|quota|too many requests|\b429\b|resource.?exhausted|hit your .*limit|upgrade your (plan|subscription)/i;
+const RX_AUTH = /not logged in|please log ?in|log ?in required|authenticat|unauthori[sz]ed|\b401\b|invalid.*(token|credential)|sign.?in (required|again)|expired.*(token|session)/i;
+
+function classify(def, msg) {
+  const m = stripAnsi(msg).trim().slice(-600);
+  if (RX_LIMIT.test(m)) return aiError(`Wyczerpano limit konta ${def.name}. Spróbuj później albo połącz kolejne konto w Ustawieniach → AI – aplikacja przełączy się na nie automatycznie.`, 'AI_LIMIT');
+  if (RX_AUTH.test(m)) return aiError(`Konto ${def.name} nie jest zalogowane (lub sesja wygasła). Otwórz Ustawienia → AI i kliknij „Połącz” przy ${def.name}.`, 'AI_AUTH');
+  return aiError(`${def.program}: ${m || 'nieoczekiwana odpowiedź'}`);
 }
 
-function findClaude(customPath) {
-  if (customPath && fs.existsSync(customPath)) return customPath;
-  for (const p of candidatesForClaude()) {
-    try { if (fs.statSync(p).isFile()) return p; } catch (_) { /* brak */ }
-  }
-  return null;
+const NO_FILES = 'Nie twórz ani nie modyfikuj żadnych plików i nie uruchamiaj poleceń. Odpowiedz wyłącznie wynikiem w żądanym formacie JSON.';
+
+function fullPrompt(system, prompt, webSearch) {
+  const web = webSearch ? 'Możesz korzystać z wyszukiwania w internecie (tylko wiedza ogólna).' : 'Nie korzystaj z internetu.';
+  return `${system}\n\n---\n\n${prompt}\n\n${web} ${NO_FILES}`;
 }
 
-function runProcess(cmd, args, input, { cwd, timeoutMs = 300000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const isWinScript = process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
-    const child = spawn(isWinScript ? `"${cmd}"` : cmd, args, {
-      cwd,
-      shell: isWinScript,
-      windowsHide: true,
-      env: process.env
-    });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('Claude Code nie odpowiedział w wyznaczonym czasie.'));
-    }, timeoutMs);
-    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
-    child.stderr.on('data', (d) => { err += d.toString('utf8'); });
-    child.on('error', (e) => { clearTimeout(timer); reject(e); });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, out, err });
-    });
-    if (input != null) child.stdin.end(input, 'utf8');
-    else child.stdin.end();
-  });
-}
+function workDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'asystent-ipet-')); }
+function cleanup(dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* ignore */ } }
 
-class ClaudeCodeProvider {
-  constructor(settings) {
-    this.settings = settings;
-  }
-
-  get label() { return 'Konto Claude (Claude Code)'; }
-
+class CliProvider {
+  constructor(id, settings) { this.def = DEFS[id]; this.settings = settings; }
+  get id() { return this.def.id; }
+  get label() { return `${this.def.name} (${this.def.program})`; }
   get isLocal() { return false; }
-
-  locate() { return findClaude(this.settings.ai.claudePath); }
-
+  locate() { return findBinary(this.def, (this.settings.ai.paths || {})[this.def.id] || (this.def.id === 'claude-code' ? this.settings.ai.claudePath : '')); }
+  requireBin() {
+    const bin = this.locate();
+    if (!bin) throw aiError(`Nie znaleziono programu ${this.def.program}. Otwórz Ustawienia → AI i kliknij „Połącz” przy ${this.def.name}.`, 'AI_AUTH');
+    return bin;
+  }
   async version() {
     const bin = this.locate();
     if (!bin) return null;
-    const r = await runProcess(bin, ['--version'], null, { timeoutMs: 20000 });
-    return (r.out || r.err).trim();
+    const r = await run(bin, ['--version'], { timeoutMs: 20000 });
+    return stripAnsi(r.out || r.err).trim().split('\n')[0] || null;
+  }
+  async test() {
+    const v = await this.version();
+    if (!v) throw aiError(`Nie znaleziono programu ${this.def.program} na tym komputerze.`);
+    const r = await this.run({ system: 'Jesteś testem połączenia.', prompt: 'Odpowiedz dokładnie tekstem: {"ok":true}', test: true });
+    return `${this.def.name}: połączenie działa (${v}) – ${r.text.trim().slice(0, 40)}`;
+  }
+}
+
+// ─────────── ChatGPT – Codex CLI (`codex exec`) ───────────
+class CodexProvider extends CliProvider {
+  constructor(settings) { super('codex', settings); }
+
+  args({ outFile, webSearch, model }) {
+    // read-only + wyłączone narzędzie powłoki: model nie czyta plików i nie uruchamia poleceń
+    const a = ['exec', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--sandbox', 'read-only',
+      '-c', 'features.shell_tool=false', '-c', `web_search=${webSearch ? 'live' : 'disabled'}`, '-o', outFile];
+    const m = model || this.settings.ai.codexModel;
+    if (m) a.push('-m', m);
+    a.push('-'); // treść zapytania ze standardowego wejścia (bez limitu długości wiersza poleceń)
+    return a;
   }
 
   async run({ system, prompt, images = [], webSearch = false, model }) {
-    const bin = this.locate();
-    if (!bin) {
-      throw new Error('Nie znaleziono programu Claude Code. Zainstaluj go (https://claude.com/claude-code), zaloguj się poleceniem „claude” i spróbuj ponownie – albo wskaż ścieżkę w Ustawieniach.');
-    }
-    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'asystent-ipet-'));
+    if (images.length) throw aiError('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
+    const bin = this.requireBin();
+    const work = workDir();
+    const outFile = path.join(work, 'odpowiedz.txt');
     try {
-      if (images.length) throw new Error('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
-      // Claude Code działa w pustym katalogu tymczasowym i NIE ma narzędzi do plików ani poleceń –
-      // wyłącznie wyszukiwanie i czytanie stron internetowych (gdy włączone).
-      const tools = webSearch ? ['WebSearch', 'WebFetch'] : [];
-      const full = `${system}\n\n---\n\n${prompt}\n\nNie twórz ani nie modyfikuj żadnych plików. Odpowiedz wyłącznie wynikiem w żądanym formacie JSON.`;
-      const args = ['-p', '--output-format', 'json', '--no-session-persistence', '--model', model || this.settings.ai.model || 'sonnet'];
-      if (tools.length) args.push('--tools', tools.join(','), '--allowedTools', tools.join(','));
-      else args.push('--tools', process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) ? '""' : '');
-      const r = await runProcess(bin, args, full, { cwd: work, timeoutMs: 12 * 60 * 1000 });
+      const r = await run(bin, this.args({ outFile, webSearch, model }), { input: fullPrompt(system, prompt, webSearch), cwd: work, timeoutMs: TIMEOUT });
+      let text = '';
+      try { text = fs.readFileSync(outFile, 'utf8'); } catch (_) { /* brak */ }
+      if (text.trim()) return { text };
+      if (r.timedOut) throw aiError('ChatGPT nie odpowiedział w wyznaczonym czasie.');
+      throw classify(this.def, r.err || r.out || `kod ${r.code}`);
+    } finally { cleanup(work); }
+  }
+}
+
+// ─────────── Google Gemini – Antigravity CLI (`agy`, tryb bez okna) ───────────
+function parseAgyOutput(out) {
+  const lines = String(out || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let env = null;
+  let deltas = '';
+  for (const l of lines) {
+    let j;
+    try { j = JSON.parse(l); } catch (_) { continue; }
+    if (j && j.event === 'result' && j.result) env = j.result;
+    else if (j && j.event === 'step_update' && j.step_update && j.step_update.step_type === 'agent_response' && j.step_update.text_delta) deltas += j.step_update.text_delta;
+    else if (j && (j.response !== undefined || j.status)) env = j;
+  }
+  if (!env) {
+    // całe wyjście jako jeden obiekt JSON (sformatowany w wielu wierszach)
+    try { const j = JSON.parse(String(out || '').trim()); if (j && typeof j === 'object') env = j.result || j; } catch (_) { /* nie JSON */ }
+  }
+  return { response: (env && env.response) || deltas || '', status: env && env.status, error: env && env.error };
+}
+
+class GeminiProvider extends CliProvider {
+  constructor(settings) { super('gemini', settings); }
+
+  // Krótsze zapytania: `-p` (tryb podstawowy). Dłuższe niż limit wiersza poleceń (Windows ~32 tys. znaków):
+  // udokumentowany tryb strumieniowy – zapytanie jako zdarzenie JSON na standardowym wejściu.
+  args({ model, full, stream }) {
+    const a = ['--output-format', stream ? 'stream-json' : 'json', '--print-timeout', '12m', '--disable-slash-commands', '--sandbox'];
+    if (stream) a.push('--input-format', 'stream-json');
+    const m = model || this.settings.ai.geminiModel;
+    if (m) a.push('--model', m);
+    if (!stream) a.push('-p', full); // -p na końcu: agy traktuje dalsze argumenty jako treść
+    return a;
+  }
+
+  async run({ system, prompt, images = [], webSearch = false, model }) {
+    if (images.length) throw aiError('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
+    const bin = this.requireBin();
+    const work = workDir();
+    const full = fullPrompt(system, prompt, webSearch);
+    const stream = full.length > (process.platform === 'win32' ? 24000 : 100000);
+    try {
+      const input = stream ? JSON.stringify({ event: 'user', message: { content: full } }) + '\n' : null;
+      const r = await run(bin, this.args({ model, full, stream }), { input, cwd: work, timeoutMs: TIMEOUT });
+      const p = parseAgyOutput(r.out);
+      if (p.response && String(p.response).trim() && p.status !== 'ERROR') return { text: String(p.response) };
+      if (r.timedOut) throw aiError('Gemini nie odpowiedział w wyznaczonym czasie.');
+      throw classify(this.def, [p.error, r.err, r.out].filter(Boolean).join('\n') || `kod ${r.code}`);
+    } finally { cleanup(work); }
+  }
+}
+
+// ─────────── Claude – Claude Code (`claude -p`) ───────────
+class ClaudeCodeProvider extends CliProvider {
+  constructor(settings) { super('claude-code', settings); }
+
+  args({ webSearch, model, bin }) {
+    const tools = webSearch ? ['WebSearch', 'WebFetch'] : [];
+    const a = ['-p', '--output-format', 'json', '--no-session-persistence', '--model', model || this.settings.ai.model || 'sonnet'];
+    if (tools.length) a.push('--tools', tools.join(','), '--allowedTools', tools.join(','));
+    else a.push('--tools', process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin || '') ? '""' : '');
+    return a;
+  }
+
+  async run({ system, prompt, images = [], webSearch = false, model, test }) {
+    if (images.length) throw aiError('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
+    const bin = this.requireBin();
+    const work = workDir();
+    try {
+      const r = await run(bin, this.args({ webSearch, model: model || (test ? 'haiku' : null), bin }), { input: fullPrompt(system, prompt, webSearch), cwd: work, timeoutMs: TIMEOUT });
       let parsed = null;
       try {
         parsed = JSON.parse(r.out);
         if (Array.isArray(parsed)) parsed = parsed.find((x) => x.type === 'result') || parsed[parsed.length - 1];
       } catch (_) { /* nie JSON */ }
       if (!parsed) {
-        const msg = (r.err || r.out || '').trim().slice(0, 600);
-        if (/login|log in|authenticat|zaloguj/i.test(msg)) {
-          throw new Error('Claude Code nie jest zalogowany. Otwórz terminal, uruchom „claude” i zaloguj się swoim kontem Claude.');
-        }
-        throw new Error('Claude Code zwrócił nieoczekiwaną odpowiedź: ' + (msg || `kod ${r.code}`));
+        if (r.timedOut) throw aiError('Claude nie odpowiedział w wyznaczonym czasie.');
+        throw classify(this.def, r.err || r.out || `kod ${r.code}`);
       }
-      if (parsed.is_error) {
-        const msg = String(parsed.result || parsed.subtype || 'błąd');
-        if (/authenticat|log ?in|credential|unauthori[sz]ed|401/i.test(msg)) {
-          throw new Error('Claude Code nie jest zalogowany (lub sesja wygasła). Otwórz terminal, uruchom „claude”, wpisz /login i zaloguj się swoim kontem Claude.');
-        }
-        if (/usage limit|rate limit|limit reached|429/i.test(msg)) {
-          throw new Error('Osiągnięto limit użycia Twojego planu Claude. Spróbuj później albo przełącz się na klucz API w Ustawieniach.');
-        }
-        throw new Error('Claude Code: ' + msg.slice(0, 600));
-      }
+      if (parsed.is_error) throw classify(this.def, String(parsed.result || parsed.subtype || 'błąd'));
       return { text: String(parsed.result || ''), usage: { costUsd: parsed.total_cost_usd || null } };
-    } finally {
-      try { fs.rmSync(work, { recursive: true, force: true }); } catch (_) { /* ignore */ }
-    }
-  }
-
-  async test() {
-    const v = await this.version();
-    if (!v) throw new Error('Nie znaleziono Claude Code na tym komputerze.');
-    const r = await this.run({ system: 'Jesteś testem połączenia.', prompt: 'Odpowiedz dokładnie tekstem: {"ok":true}', model: 'haiku' });
-    return `${v} – połączenie działa (${r.text.trim().slice(0, 40)})`;
+    } finally { cleanup(work); }
   }
 }
 
+// ─────────── klucz API Claude (zaawansowane) ───────────
 class ApiProvider {
-  constructor(settings, getKey) {
-    this.settings = settings;
-    this.getKey = getKey;
-  }
-
+  constructor(settings, getKey) { this.settings = settings; this.getKey = getKey; }
+  get id() { return 'api'; }
   get label() { return 'Klucz API Claude'; }
-
   get isLocal() { return false; }
 
   client() {
     const key = this.getKey();
-    if (!key) throw new Error('Brak klucza API. Wklej klucz w Ustawieniach → AI.');
+    if (!key) throw aiError('Brak klucza API. Wklej klucz w Ustawieniach → AI → Zaawansowane.', 'AI_AUTH');
     const Anthropic = require('@anthropic-ai/sdk');
     const Ctor = Anthropic.default || Anthropic.Anthropic || Anthropic;
     return new Ctor({ apiKey: key, maxRetries: 2, timeout: 5 * 60 * 1000 });
   }
 
   async run({ system, prompt, images = [], webSearch = false, model, maxTokens = 16000 }) {
-    if (images.length) throw new Error('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
+    if (images.length) throw aiError('Zdjęcia nie są wysyłane do chmury – analiza obrazu odbywa się lokalnie.');
     const client = this.client();
-    const content = [];
-    for (const img of images) {
-      content.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType || 'image/jpeg', data: img.data } });
-    }
-    content.push({ type: 'text', text: prompt });
-    const messages = [{ role: 'user', content }];
-    const params = {
-      model: model || this.settings.ai.apiModel || 'claude-sonnet-5-5',
-      max_tokens: maxTokens,
-      system,
-      messages
-    };
+    const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }];
+    const params = { model: model || this.settings.ai.apiModel || 'claude-sonnet-5-5', max_tokens: maxTokens, system, messages };
     if (webSearch) params.tools = [API_WEB_SEARCH_TOOL];
     let texts = [];
-    for (let i = 0; i < 5; i++) {
-      const res = await client.messages.create(params);
-      texts = res.content.filter((b) => b.type === 'text').map((b) => b.text);
-      if (res.stop_reason === 'pause_turn') {
-        // długie wyszukiwanie po stronie serwera – kontynuuj tę samą turę
-        messages.push({ role: 'assistant', content: res.content });
-        continue;
+    try {
+      for (let i = 0; i < 5; i++) {
+        const res = await client.messages.create(params);
+        texts = res.content.filter((b) => b.type === 'text').map((b) => b.text);
+        if (res.stop_reason === 'pause_turn') { messages.push({ role: 'assistant', content: res.content }); continue; }
+        return { text: texts.join('\n'), usage: res.usage };
       }
-      return { text: texts.join('\n'), usage: res.usage };
+    } catch (e) {
+      if (e && (e.status === 429 || RX_LIMIT.test(e.message || ''))) throw aiError('Osiągnięto limit klucza API Claude. Spróbuj później.', 'AI_LIMIT');
+      throw e;
     }
     return { text: texts.join('\n') };
   }
@@ -206,49 +250,19 @@ class ApiProvider {
   }
 }
 
-function isLoopbackUrl(u) {
-  try { const h = new URL(u).hostname; return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'; } catch (_) { return false; }
+function createProvider(id, settings, getKey) {
+  if (id === 'api') return new ApiProvider(settings, getKey);
+  if (id === 'gemini') return new GeminiProvider(settings);
+  if (id === 'claude-code') return new ClaudeCodeProvider(settings);
+  return new CodexProvider(settings);
 }
 
-// Lokalny model przez Ollama (https://ollama.com). Gdy adres to localhost – dane nie opuszczają komputera.
-class OllamaProvider {
-  constructor(settings) { this.settings = settings; }
-
-  get label() { return 'Lokalny model (Ollama)'; }
-
-  get url() { return (this.settings.ai.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, ''); }
-
-  get isLocal() { return isLoopbackUrl(this.url); }
-
-  async run({ system, prompt, images = [], model }) {
-    const msg = { role: 'user', content: prompt };
-    if (images.length) msg.images = images.map((i) => i.data);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15 * 60 * 1000);
-    try {
-      const res = await fetch(this.url + '/api/chat', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: model || this.settings.ai.ollamaModel, stream: false, options: { num_ctx: 16384, temperature: 0.4 }, messages: [{ role: 'system', content: system }, msg] }),
-        signal: ctrl.signal
-      });
-      if (!res.ok) throw new Error(`Ollama: ${res.status} ${(await res.text()).slice(0, 200)}`);
-      const j = await res.json();
-      return { text: (j.message && j.message.content) || '' };
-    } catch (e) {
-      if (/ECONNREFUSED|fetch failed/i.test(String(e.message || e))) throw new Error('Nie można połączyć się z Ollama pod adresem ' + this.url + '. Zainstaluj Ollama (ollama.com) i pobierz model, np. „ollama pull ' + this.settings.ai.ollamaModel + '”.');
-      throw e;
-    } finally { clearTimeout(timer); }
-  }
-
-  async test() {
-    const res = await fetch(this.url + '/api/tags').catch(() => null);
-    if (!res || !res.ok) throw new Error('Ollama nie odpowiada pod adresem ' + this.url);
-    const j = await res.json();
-    const names = (j.models || []).map((m) => m.name);
-    if (!names.some((n) => n.startsWith(this.settings.ai.ollamaModel.split(':')[0]))) throw new Error(`Ollama działa, ale brak modelu ${this.settings.ai.ollamaModel}. Dostępne: ${names.join(', ') || 'brak'}`);
-    return `Ollama działa (${this.isLocal ? 'lokalnie' : 'UWAGA: adres zdalny'}), model: ${this.settings.ai.ollamaModel}`;
-  }
+// Kolejność prób: wybrane konto, a przy wyczerpanym limicie – kolejne połączone konta.
+function providerChain(ai) {
+  const first = ai.provider;
+  if (!ai.fallback || first === 'api') return [first];
+  const order = (ai.order && ai.order.length ? ai.order : ACCOUNT_IDS).filter((id) => ACCOUNT_IDS.includes(id));
+  return [first, ...order.filter((id) => id !== first && ai.connected && ai.connected[id])];
 }
 
 function extractJson(text) {
@@ -269,4 +283,6 @@ function extractJson(text) {
   throw new Error('Nie udało się odczytać odpowiedzi modelu jako JSON.');
 }
 
-module.exports = { ClaudeCodeProvider, ApiProvider, OllamaProvider, extractJson, findClaude, isLoopbackUrl };
+const findClaude = (customPath) => findBinary(DEFS['claude-code'], customPath);
+
+module.exports = { DEFS, ACCOUNT_IDS, CodexProvider, GeminiProvider, ClaudeCodeProvider, ApiProvider, createProvider, providerChain, parseAgyOutput, classify, stripAnsi, extractJson, findClaude };
