@@ -88,7 +88,7 @@ Przenosisz dane z dawnej wersji przenośnej? Skopiuj zawartość folderu „Asys
 Bez sekretów powstaje APK testowy podpisany kluczem debug. Ten klucz jest inny w każdym buildzie, więc aktualizacja wymaga odinstalowania aplikacji, **a to usuwa dane**. Żeby aktualizacje zachowywały dane, utwórz raz własny klucz:
 
 ```bash
-keytool -genkeypair -v -keystore asystent-ipet.jks -alias asystentipet -keyalg RSA -keysize 2048 -validity 10000
+keytool -genkeypair -v -keystore asystent-ipet.jks -alias asystentipet -keyalg RSA -keysize 4096 -validity 10000
 base64 -w0 asystent-ipet.jks   # wynik wklej jako sekret ANDROID_KEYSTORE_BASE64
 ```
 
